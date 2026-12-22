@@ -491,6 +491,10 @@ def collect_smolvla_dataset(
     lerobot_summary: Optional[Dict[str, Any]] = None
     resolved_lerobot_dir = Path(lerobot_dir) if lerobot_dir else (out_root / "lerobot_smolvla")
     if export_lerobot:
+        print(
+            f"[collect] Exporting LeRobot(smolvla) dataset from {len(input_dirs)} dir(s) -> {resolved_lerobot_dir} ...",
+            flush=True,
+        )
         lerobot_summary = export_to_openpi_lerobot(
             input_dirs=input_dirs,
             output_dir=resolved_lerobot_dir,
