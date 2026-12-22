@@ -33,13 +33,14 @@ smolvla_tools/
   - `both` 模式：对同一组 seed 同时采集 clean 与 perturbed 多轨迹。
 
 ```bash
-# 单个 seed=3000 生成 4 条不同 clean 轨迹 + 2 条 E1-E4 恢复轨迹，并导出 LeRobot(smolvla)
+# 单个 seed=3000 生成 4 条不同 clean 轨迹 + 2 条 E1-E4 恢复轨迹（4 进程并行），并导出 LeRobot(smolvla)
 ./run_collect.sh \
   --task StackCube-v1 \
   --seeds 3000 \
   --mode both \
   --trajs-per-seed 4 \
   --perturbed-per-seed 2 \
+  --num-workers 4 \
   --output-dir ./datasets/seed3000_multi
 ```
 

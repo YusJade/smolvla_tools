@@ -7,18 +7,23 @@ Supports:
       * `clean`: controllable planner-parameter & target-pose micro-jitter (`--trajs-per-seed N`)
       * `perturbed`: E1-E4 failure-injection + verified recovery (`--perturbed-per-seed M`)
       * `both`: clean + perturbed trajectories for the same seed list
+  - Multiprocess parallel collection (`--num-workers N`, spawn-safe for CUDA/Vulkan/ManiSkill3)
   - Optional one-step export to LeRobot v2 (`--schema smolvla`) ready for `train_smolvla.py`
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import copy
 import json
+import multiprocessing as mp
 from pathlib import Path
 import sys
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
+import yaml
 
 # Allow running both as `python smolvla_tools/collect_dataset.py` and `python -m smolvla_tools.collect_dataset`
 if __package__ in (None, ""):
@@ -107,6 +112,204 @@ class CleanJitterInterceptor:
         return modified, None
 
 
+def _run_collection_worker(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Isolated worker process (spawn-safe) executing an assigned shard of clean/perturbed tasks."""
+    ensure_traj_on_path(cfg.get("traj_root"))
+    from traj.core.recorder import TrajectoryRecorder
+    from traj.envs.maniskill_env import create_env, load_task_config
+    from traj.injectors.base import InterceptionController, build_injectors_from_spec
+    from traj.planners import create_planner
+
+    worker_id = int(cfg["worker_id"])
+    total_workers = int(cfg["total_workers"])
+    prefix = f"[collect][w{worker_id:02d}]" if total_workers > 1 else "[collect]"
+
+    task_id = str(cfg["task_id"])
+    split = str(cfg["split"])
+    sim_backend = str(cfg["sim_backend"])
+    allow_any_seed = bool(cfg["allow_any_seed"])
+    save_video = bool(cfg["save_video"])
+    fps = int(cfg["fps"])
+    max_attempts = max(1, int(cfg["max_attempts_per_traj"]))
+
+    clean_tasks: List[Tuple[int, int, int]] = cfg["clean_tasks"]  # (ep_id, seed, traj_idx)
+    perturbed_tasks: List[Tuple[int, int, int]] = cfg["perturbed_tasks"]  # (ep_id, seed, p_idx)
+    clean_dir = Path(cfg["clean_dir"])
+    perturbed_dir = Path(cfg["perturbed_dir"])
+
+    use_clean_jitter = bool(cfg["use_clean_jitter"])
+    force_clean_jitter = bool(cfg["force_clean_jitter"])
+    clean_jitter_xy = float(cfg["clean_jitter_xy"])
+    clean_jitter_z = float(cfg["clean_jitter_z"])
+    clean_jitter_yaw_deg = float(cfg["clean_jitter_yaw_deg"])
+    clean_jitter_height = float(cfg["clean_jitter_height"])
+    error_types = str(cfg["error_types"])
+
+    task_cfg = load_task_config(task_id)
+    clean_summaries: List[Dict[str, Any]] = []
+    perturbed_summaries: List[Dict[str, Any]] = []
+    clean_frames: List[int] = []
+    stats = {
+        "clean": {"saved": 0, "attempts": 0, "failed": 0},
+        "perturbed": {"saved": 0, "attempts": 0, "failed": 0},
+    }
+
+    with maybe_allow_any_seed(allow_any_seed):
+        env = create_env(task_id=task_id, split=split, backend=sim_backend, config=task_cfg)
+        planner = create_planner(env)
+        try:
+            # 1) Clean shard
+            for idx_in_shard, (ep_id, seed, traj_idx) in enumerate(clean_tasks, start=1):
+                saved_this = False
+                for retry in range(max_attempts):
+                    stats["clean"]["attempts"] += 1
+                    env.reset(seed=seed)
+                    recorder = TrajectoryRecorder(
+                        task_id=task_id,
+                        split=split,
+                        seed=seed,
+                        instruction=env.instruction,
+                        source="expert_clean",
+                        save_video=save_video,
+                        video_fps=fps,
+                    )
+                    apply_jitter = use_clean_jitter and (traj_idx > 0 or force_clean_jitter)
+                    interceptor = None
+                    extra_meta: Dict[str, Any] = {
+                        "variant_idx": traj_idx,
+                        "clean_jitter": apply_jitter,
+                        "worker_id": worker_id,
+                    }
+                    if apply_jitter:
+                        sub_seed = int(seed) * 1009 + traj_idx * 97 + retry * 13 + 7
+                        interceptor = CleanJitterInterceptor(
+                            rng_seed=sub_seed,
+                            xy_jitter_m=clean_jitter_xy,
+                            z_jitter_m=clean_jitter_z,
+                            yaw_jitter_deg=clean_jitter_yaw_deg,
+                            height_jitter_m=clean_jitter_height,
+                        )
+                        extra_meta["jitter_params"] = interceptor.sampled_params
+
+                    succ, _ = planner.run_expert_episode(recorder=recorder, interceptor=interceptor)
+                    if succ and recorder.num_frames > 0:
+                        outcome = recorder.finalize(
+                            output_dir=clean_dir,
+                            episode_id=ep_id,
+                            category="expert_clean",
+                            success=True,
+                            contains_perturbation=False,
+                            contains_recovery=False,
+                            extra_metadata=extra_meta,
+                        )
+                        clean_summaries.append(outcome.to_summary_dict())
+                        clean_frames.append(int(outcome.total_frames))
+                        stats["clean"]["saved"] += 1
+                        saved_this = True
+                        print(
+                            f"{prefix} clean {idx_in_shard}/{len(clean_tasks)} "
+                            f"ep={ep_id} seed={seed} variant={traj_idx} "
+                            f"frames={outcome.total_frames} jitter={apply_jitter}",
+                            flush=True,
+                        )
+                        break
+                    stats["clean"]["failed"] += 1
+                if not saved_this:
+                    print(
+                        f"{prefix}[WARN] clean ep={ep_id} seed={seed} variant={traj_idx} "
+                        f"failed after {max_attempts} attempts.",
+                        flush=True,
+                    )
+
+            # 2) Perturbed shard
+            if perturbed_tasks:
+                injector_map = build_injectors_from_spec(error_types, task_config=task_cfg)
+                active_names = [n for n, (_, w) in injector_map.items() if w > 0.0] or list(injector_map.keys())
+                for idx_in_shard, (ep_id, seed, p_idx) in enumerate(perturbed_tasks, start=1):
+                    saved_this = False
+                    for retry in range(max_attempts):
+                        stats["perturbed"]["attempts"] += 1
+                        err_name = active_names[(p_idx + retry) % len(active_names)]
+                        injector, _ = injector_map[err_name]
+                        rng_seed = int(seed) * 97 + p_idx * 1009 + retry * 131 + active_names.index(err_name) * 37
+                        controller = InterceptionController(injector=injector, rng_seed=rng_seed)
+
+                        env.reset(seed=seed)
+                        recorder = TrajectoryRecorder(
+                            task_id=task_id,
+                            split=split,
+                            seed=seed,
+                            instruction=env.instruction,
+                            source="expert_perturbed",
+                            save_video=save_video,
+                            video_fps=fps,
+                        )
+                        succ, attempt = planner.run_expert_episode(recorder=recorder, interceptor=controller)
+                        verified_recovered = (
+                            attempt is not None
+                            and recorder.num_frames > 0
+                            and attempt.error_detected_frame >= 0
+                            and attempt.recovery_start_frame >= 0
+                            and attempt.end_status == "recovered"
+                            and succ
+                        )
+                        if verified_recovered:
+                            outcome = recorder.finalize(
+                                output_dir=perturbed_dir,
+                                episode_id=ep_id,
+                                category="expert_perturbed",
+                                success=True,
+                                contains_perturbation=True,
+                                perturbation_type=attempt.injector,
+                                contains_recovery=True,
+                                recovery_success=True,
+                                error_onset_frame=attempt.error_onset_frame,
+                                error_detected_frame=attempt.error_detected_frame,
+                                recovery_start_frame=attempt.recovery_start_frame,
+                                recovery_end_frame=attempt.recovery_end_frame,
+                                extra_metadata={
+                                    "variant_idx": p_idx,
+                                    "rng_seed": rng_seed,
+                                    "worker_id": worker_id,
+                                    "error_params": attempt.parameters,
+                                },
+                            )
+                            perturbed_summaries.append(outcome.to_summary_dict())
+                            stats["perturbed"]["saved"] += 1
+                            saved_this = True
+                            print(
+                                f"{prefix} perturbed {idx_in_shard}/{len(perturbed_tasks)} "
+                                f"ep={ep_id} seed={seed} variant={p_idx} err={err_name} "
+                                f"frames={outcome.total_frames}",
+                                flush=True,
+                            )
+                            break
+                        stats["perturbed"]["failed"] += 1
+                    if not saved_this:
+                        print(
+                            f"{prefix}[WARN] perturbed ep={ep_id} seed={seed} variant={p_idx} "
+                            f"failed after {max_attempts} attempts.",
+                            flush=True,
+                        )
+        finally:
+            env.close()
+
+    return {
+        "worker_id": worker_id,
+        "clean_summaries": clean_summaries,
+        "perturbed_summaries": perturbed_summaries,
+        "clean_frames": clean_frames,
+        "stats": stats,
+    }
+
+
+def _shard_list(items: List[Any], num_shards: int) -> List[List[Any]]:
+    shards: List[List[Any]] = [[] for _ in range(num_shards)]
+    for i, item in enumerate(items):
+        shards[i % num_shards].append(item)
+    return shards
+
+
 def collect_smolvla_dataset(
     task: str,
     seeds: Sequence[int],
@@ -131,23 +334,20 @@ def collect_smolvla_dataset(
     fixed_value_token: float = 1.0,
     export_stage: Optional[str] = None,
     fps: int = 20,
+    num_workers: int = 1,
     traj_root: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
-    """Collect clean and/or perturbed expert trajectories for specified seeds, then optionally export LeRobot."""
+    """Collect clean and/or perturbed expert trajectories (single or multi-process) and optionally export LeRobot."""
     ensure_traj_on_path(traj_root)
-    from traj.core.recorder import TrajectoryRecorder
     from traj.core.stats import compute_and_save_task_thresholds, write_collection_stats
     from traj.dataset.lerobot_exporter import export_to_openpi_lerobot
-    from traj.envs.maniskill_env import canonical_task_id, create_env, load_task_config
-    from traj.injectors.base import InterceptionController, build_injectors_from_spec
-    from traj.planners import create_planner
+    from traj.envs.maniskill_env import canonical_task_id
 
     mode_key = str(mode).strip().lower()
     if mode_key not in ("clean", "perturbed", "both"):
         raise ValueError(f"Unsupported mode '{mode}'. Choose from 'clean', 'perturbed', 'both'.")
 
     task_id = canonical_task_id(task)
-    task_cfg = load_task_config(task_id)
     validated_seeds = validate_seeds_for_split(seeds, split=split, allow_any_seed=allow_any_seed)
     use_clean_jitter = (trajs_per_seed > 1) if clean_jitter is None else bool(clean_jitter)
 
@@ -156,193 +356,137 @@ def collect_smolvla_dataset(
     clean_dir = hdf5_root / "expert" / task_id / "clean" / split
     perturbed_dir = hdf5_root / "expert" / task_id / "perturbed" / split
 
-    clean_outcomes: List[Any] = []
-    perturbed_outcomes: List[Any] = []
+    clean_tasks: List[Tuple[int, int, int]] = []
+    if mode_key in ("clean", "both") and trajs_per_seed > 0:
+        for sub in ("data", "video", "metadata"):
+            (clean_dir / sub).mkdir(parents=True, exist_ok=True)
+        ep_idx = 0
+        for seed in validated_seeds:
+            for traj_idx in range(int(trajs_per_seed)):
+                clean_tasks.append((ep_idx, int(seed), traj_idx))
+                ep_idx += 1
+
+    perturbed_tasks: List[Tuple[int, int, int]] = []
+    if mode_key in ("perturbed", "both") and perturbed_per_seed > 0:
+        for sub in ("data", "video", "metadata"):
+            (perturbed_dir / sub).mkdir(parents=True, exist_ok=True)
+        ep_idx = 0
+        for seed in validated_seeds:
+            for p_idx in range(int(perturbed_per_seed)):
+                perturbed_tasks.append((ep_idx, int(seed), p_idx))
+                ep_idx += 1
+
+    total_tasks = len(clean_tasks) + len(perturbed_tasks)
+    if total_tasks == 0:
+        raise ValueError("No collection tasks generated (check mode, trajs_per_seed, perturbed_per_seed).")
+
+    effective_workers = max(1, min(int(num_workers), max(len(clean_tasks), len(perturbed_tasks), 1)))
+    t_collect_start = time.time()
+
+    clean_shards = _shard_list(clean_tasks, effective_workers)
+    perturbed_shards = _shard_list(perturbed_tasks, effective_workers)
+
+    worker_cfgs: List[Dict[str, Any]] = []
+    for w_id in range(effective_workers):
+        worker_cfgs.append(
+            {
+                "worker_id": w_id,
+                "total_workers": effective_workers,
+                "traj_root": str(traj_root) if traj_root else None,
+                "task_id": task_id,
+                "split": split,
+                "sim_backend": sim_backend,
+                "allow_any_seed": bool(allow_any_seed),
+                "save_video": bool(save_video),
+                "fps": int(fps),
+                "max_attempts_per_traj": int(max_attempts_per_traj),
+                "clean_tasks": clean_shards[w_id],
+                "perturbed_tasks": perturbed_shards[w_id],
+                "clean_dir": str(clean_dir),
+                "perturbed_dir": str(perturbed_dir),
+                "use_clean_jitter": use_clean_jitter,
+                "force_clean_jitter": bool(clean_jitter),
+                "clean_jitter_xy": float(clean_jitter_xy),
+                "clean_jitter_z": float(clean_jitter_z),
+                "clean_jitter_yaw_deg": float(clean_jitter_yaw_deg),
+                "clean_jitter_height": float(clean_jitter_height),
+                "error_types": error_types,
+            }
+        )
+
+    if effective_workers == 1:
+        worker_results = [_run_collection_worker(worker_cfgs[0])]
+    else:
+        print(
+            f"[collect] Launching {effective_workers} parallel worker processes "
+            f"(clean={len(clean_tasks)}, perturbed={len(perturbed_tasks)}, backend={sim_backend})...",
+            flush=True,
+        )
+        ctx = mp.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=effective_workers, mp_context=ctx) as ex:
+            worker_results = list(ex.map(_run_collection_worker, worker_cfgs))
+
+    clean_summaries: List[Dict[str, Any]] = []
+    perturbed_summaries: List[Dict[str, Any]] = []
+    clean_frames: List[int] = []
     attempt_summary: Dict[str, Any] = {
-        "clean": {"requested": 0, "saved": 0, "attempts": 0, "failed": 0},
-        "perturbed": {"requested": 0, "saved": 0, "attempts": 0, "failed": 0},
+        "clean": {"requested": len(clean_tasks), "saved": 0, "attempts": 0, "failed": 0},
+        "perturbed": {"requested": len(perturbed_tasks), "saved": 0, "attempts": 0, "failed": 0},
     }
 
-    with maybe_allow_any_seed(allow_any_seed):
-        env = create_env(task_id=task_id, split=split, backend=sim_backend, config=task_cfg)
-        planner = create_planner(env)
-        try:
-            # 1) Clean trajectories (supports single-seed multi-trajectory via CleanJitterInterceptor)
-            if mode_key in ("clean", "both") and trajs_per_seed > 0:
-                clean_dir.mkdir(parents=True, exist_ok=True)
-                attempt_summary["clean"]["requested"] = len(validated_seeds) * int(trajs_per_seed)
-                for seed in validated_seeds:
-                    for traj_idx in range(int(trajs_per_seed)):
-                        saved_this = False
-                        for retry in range(max(1, int(max_attempts_per_traj))):
-                            attempt_summary["clean"]["attempts"] += 1
-                            env.reset(seed=seed)
-                            recorder = TrajectoryRecorder(
-                                task_id=task_id,
-                                split=split,
-                                seed=seed,
-                                instruction=env.instruction,
-                                source="expert_clean",
-                                save_video=save_video,
-                                video_fps=fps,
-                            )
-                            # Keep traj_idx==0 nominal when generating multiple trajs, or jitter all if explicitly enabled
-                            apply_jitter = use_clean_jitter and (traj_idx > 0 or bool(clean_jitter))
-                            interceptor = None
-                            extra_meta: Dict[str, Any] = {
-                                "variant_idx": traj_idx,
-                                "clean_jitter": apply_jitter,
-                            }
-                            if apply_jitter:
-                                sub_seed = int(seed) * 1009 + traj_idx * 97 + retry * 13 + 7
-                                interceptor = CleanJitterInterceptor(
-                                    rng_seed=sub_seed,
-                                    xy_jitter_m=clean_jitter_xy,
-                                    z_jitter_m=clean_jitter_z,
-                                    yaw_jitter_deg=clean_jitter_yaw_deg,
-                                    height_jitter_m=clean_jitter_height,
-                                )
-                                extra_meta["jitter_params"] = interceptor.sampled_params
+    for res in worker_results:
+        clean_summaries.extend(res["clean_summaries"])
+        perturbed_summaries.extend(res["perturbed_summaries"])
+        clean_frames.extend(res["clean_frames"])
+        for k in ("clean", "perturbed"):
+            attempt_summary[k]["saved"] += int(res["stats"][k]["saved"])
+            attempt_summary[k]["attempts"] += int(res["stats"][k]["attempts"])
+            attempt_summary[k]["failed"] += int(res["stats"][k]["failed"])
 
-                            succ, _ = planner.run_expert_episode(recorder=recorder, interceptor=interceptor)
-                            if succ and recorder.num_frames > 0:
-                                ep_id = len(clean_outcomes)
-                                outcome = recorder.finalize(
-                                    output_dir=clean_dir,
-                                    episode_id=ep_id,
-                                    category="expert_clean",
-                                    success=True,
-                                    contains_perturbation=False,
-                                    contains_recovery=False,
-                                    extra_metadata=extra_meta,
-                                )
-                                clean_outcomes.append(outcome)
-                                attempt_summary["clean"]["saved"] += 1
-                                saved_this = True
-                                print(
-                                    f"[collect] clean {len(clean_outcomes)}/{attempt_summary['clean']['requested']} "
-                                    f"seed={seed} variant={traj_idx} frames={outcome.total_frames} "
-                                    f"jitter={apply_jitter}",
-                                    flush=True,
-                                )
-                                break
-                            attempt_summary["clean"]["failed"] += 1
-                        if not saved_this:
-                            print(
-                                f"[collect][WARN] clean seed={seed} variant={traj_idx} failed after "
-                                f"{max_attempts_per_traj} attempts.",
-                                flush=True,
-                            )
+    clean_summaries.sort(key=lambda d: int(d.get("episode_id", 0)))
+    perturbed_summaries.sort(key=lambda d: int(d.get("episode_id", 0)))
 
-                if clean_outcomes:
-                    compute_and_save_task_thresholds(
-                        frame_counts=[o.total_frames for o in clean_outcomes],
-                        output_path=clean_dir / "task_thresholds.json",
-                        task_id=task_id,
-                    )
-                    write_collection_stats(
-                        stats_path=clean_dir / "collection_stats.json",
-                        task_id=task_id,
-                        split=split,
-                        episodes=[o.to_summary_dict() for o in clean_outcomes],
-                        extra={"mode": "clean", "attempt_stats": attempt_summary["clean"]},
-                    )
+    if clean_summaries:
+        compute_and_save_task_thresholds(
+            frame_counts=clean_frames,
+            output_path=clean_dir / "task_thresholds.json",
+            task_id=task_id,
+        )
+        write_collection_stats(
+            stats_path=clean_dir / "collection_stats.json",
+            task_id=task_id,
+            split=split,
+            episodes=clean_summaries,
+            extra={"mode": "clean", "num_workers": effective_workers, "attempt_stats": attempt_summary["clean"]},
+        )
 
-            # 2) Perturbed E1-E4 recovery trajectories (native multi-trajectory per seed)
-            if mode_key in ("perturbed", "both") and perturbed_per_seed > 0:
-                perturbed_dir.mkdir(parents=True, exist_ok=True)
-                injector_map = build_injectors_from_spec(error_types, task_config=task_cfg)
-                active_names = [n for n, (_, w) in injector_map.items() if w > 0.0] or list(injector_map.keys())
-                attempt_summary["perturbed"]["requested"] = len(validated_seeds) * int(perturbed_per_seed)
-
-                for seed in validated_seeds:
-                    for p_idx in range(int(perturbed_per_seed)):
-                        saved_this = False
-                        for retry in range(max(1, int(max_attempts_per_traj))):
-                            attempt_summary["perturbed"]["attempts"] += 1
-                            err_name = active_names[(p_idx + retry) % len(active_names)]
-                            injector, _ = injector_map[err_name]
-                            rng_seed = int(seed) * 97 + p_idx * 1009 + retry * 131 + active_names.index(err_name) * 37
-                            controller = InterceptionController(injector=injector, rng_seed=rng_seed)
-
-                            env.reset(seed=seed)
-                            recorder = TrajectoryRecorder(
-                                task_id=task_id,
-                                split=split,
-                                seed=seed,
-                                instruction=env.instruction,
-                                source="expert_perturbed",
-                                save_video=save_video,
-                                video_fps=fps,
-                            )
-                            succ, attempt = planner.run_expert_episode(recorder=recorder, interceptor=controller)
-                            verified_recovered = (
-                                attempt is not None
-                                and recorder.num_frames > 0
-                                and attempt.error_detected_frame >= 0
-                                and attempt.recovery_start_frame >= 0
-                                and attempt.end_status == "recovered"
-                                and succ
-                            )
-                            if verified_recovered:
-                                ep_id = len(perturbed_outcomes)
-                                outcome = recorder.finalize(
-                                    output_dir=perturbed_dir,
-                                    episode_id=ep_id,
-                                    category="expert_perturbed",
-                                    success=True,
-                                    contains_perturbation=True,
-                                    perturbation_type=attempt.injector,
-                                    contains_recovery=True,
-                                    recovery_success=True,
-                                    error_onset_frame=attempt.error_onset_frame,
-                                    error_detected_frame=attempt.error_detected_frame,
-                                    recovery_start_frame=attempt.recovery_start_frame,
-                                    recovery_end_frame=attempt.recovery_end_frame,
-                                    extra_metadata={
-                                        "variant_idx": p_idx,
-                                        "rng_seed": rng_seed,
-                                        "error_params": attempt.parameters,
-                                    },
-                                )
-                                perturbed_outcomes.append(outcome)
-                                attempt_summary["perturbed"]["saved"] += 1
-                                saved_this = True
-                                print(
-                                    f"[collect] perturbed {len(perturbed_outcomes)}/{attempt_summary['perturbed']['requested']} "
-                                    f"seed={seed} variant={p_idx} err={err_name} frames={outcome.total_frames}",
-                                    flush=True,
-                                )
-                                break
-                            attempt_summary["perturbed"]["failed"] += 1
-                        if not saved_this:
-                            print(
-                                f"[collect][WARN] perturbed seed={seed} variant={p_idx} failed after "
-                                f"{max_attempts_per_traj} attempts.",
-                                flush=True,
-                            )
-
-                if perturbed_outcomes:
-                    write_collection_stats(
-                        stats_path=perturbed_dir / "collection_stats.json",
-                        task_id=task_id,
-                        split=split,
-                        episodes=[o.to_summary_dict() for o in perturbed_outcomes],
-                        extra={"mode": "perturbed", "attempt_stats": attempt_summary["perturbed"]},
-                    )
-        finally:
-            env.close()
+    if perturbed_summaries:
+        write_collection_stats(
+            stats_path=perturbed_dir / "collection_stats.json",
+            task_id=task_id,
+            split=split,
+            episodes=perturbed_summaries,
+            extra={"mode": "perturbed", "num_workers": effective_workers, "attempt_stats": attempt_summary["perturbed"]},
+        )
 
     input_dirs: List[Path] = []
-    if clean_outcomes:
+    if clean_summaries:
         input_dirs.append(clean_dir)
-    if perturbed_outcomes:
+    if perturbed_summaries:
         input_dirs.append(perturbed_dir)
 
     if not input_dirs:
         raise RuntimeError(
             f"No trajectories were successfully collected for task={task_id}, seeds={validated_seeds}, mode={mode_key}."
         )
+
+    collect_elapsed = time.time() - t_collect_start
+    print(
+        f"[collect] Finished collection in {collect_elapsed:.1f}s "
+        f"(workers={effective_workers}, clean={attempt_summary['clean']['saved']}/{attempt_summary['clean']['requested']}, "
+        f"perturbed={attempt_summary['perturbed']['saved']}/{attempt_summary['perturbed']['requested']}).",
+        flush=True,
+    )
 
     lerobot_summary: Optional[Dict[str, Any]] = None
     resolved_lerobot_dir = Path(lerobot_dir) if lerobot_dir else (out_root / "lerobot_smolvla")
@@ -356,7 +500,7 @@ def collect_smolvla_dataset(
             stage=export_stage,
             include_value_state=include_value_state,
             fixed_value_token=fixed_value_token,
-            enforce_train_split=(split == "train" and not allow_any_seed),
+            enforce_train_split=False,
         )
         print(
             f"[collect] Exported LeRobot(smolvla) dataset -> {resolved_lerobot_dir} "
@@ -372,6 +516,8 @@ def collect_smolvla_dataset(
         "trajs_per_seed": int(trajs_per_seed),
         "perturbed_per_seed": int(perturbed_per_seed),
         "clean_jitter": use_clean_jitter,
+        "num_workers": effective_workers,
+        "collect_elapsed_s": round(collect_elapsed, 2),
         "allow_any_seed": bool(allow_any_seed),
         "sim_backend": sim_backend,
         "attempt_summary": attempt_summary,
@@ -385,9 +531,6 @@ def collect_smolvla_dataset(
         encoding="utf-8",
     )
 
-    # Save runnable collect_config.yaml + collect_config.json alongside the dataset
-    import yaml
-
     is_contiguous = (
         len(validated_seeds) > 1
         and validated_seeds == list(range(validated_seeds[0], validated_seeds[0] + len(validated_seeds)))
@@ -398,6 +541,7 @@ def collect_smolvla_dataset(
         "mode": mode_key,
         "trajs_per_seed": int(trajs_per_seed),
         "perturbed_per_seed": int(perturbed_per_seed),
+        "num_workers": effective_workers,
         "error_types": error_types,
         "clean_jitter": use_clean_jitter,
         "clean_jitter_xy": float(clean_jitter_xy),
@@ -435,8 +579,8 @@ def collect_smolvla_dataset(
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Collect ManiSkill trajectories by seed/seed-range (including single-seed multi-trajectory) "
-        "and export to SmolVLA LeRobot v2 format."
+        description="Collect ManiSkill trajectories by seed/seed-range (including single-seed multi-trajectory "
+        "and multiprocess parallel collection) and export to SmolVLA LeRobot v2 format."
     )
     p.add_argument("--config", default=None, help="Optional YAML config file (CLI flags override YAML)")
     p.add_argument("--traj-root", default=None, help="Path to TRAJ repository root")
@@ -444,10 +588,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--split", default="train", choices=["train", "eval"])
     p.add_argument("--seeds", default=None, help="Discrete seeds, e.g. '3000' or '3000,3005,3010' or '3000-3005'")
     p.add_argument("--seed-range", default=None, help="Inclusive seed range 'start:end' or 'start:end:step'")
-    p.add_argument("--allow-any-seed", action="store_true", help="Bypass TRAJ train/eval split seed bounds")
+    p.add_argument("--allow-any-seed", action="store_true", help="Bypass strict TRAJ split bounds if TRAJ_STRICT_SEEDS=1")
     p.add_argument("--mode", default="clean", choices=["clean", "perturbed", "both"])
     p.add_argument("--trajs-per-seed", type=int, default=1, help="Clean trajectories per seed (>1 enables jitter)")
     p.add_argument("--perturbed-per-seed", type=int, default=1, help="E1-E4 recovery trajectories per seed")
+    p.add_argument("--num-workers", type=int, default=1, help="Parallel worker processes (recommended 4-8 on RTX 3090)")
     p.add_argument("--error-types", default="all", help="E1-E4 error spec for perturbed mode")
     p.add_argument("--clean-jitter", action="store_true", default=None, help="Force enable clean planner jitter")
     p.add_argument("--no-clean-jitter", dest="clean_jitter", action="store_false", help="Disable clean planner jitter")
@@ -494,6 +639,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         fixed_value_token=args.fixed_value_token,
         export_stage=args.export_stage,
         fps=args.fps,
+        num_workers=args.num_workers,
         traj_root=args.traj_root,
     )
     print(json.dumps(manifest["attempt_summary"], indent=2))

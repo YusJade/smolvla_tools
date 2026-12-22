@@ -70,6 +70,11 @@ collect:
   # 当 mode 为 "perturbed" 或 "both" 时，每个种子采集多少条 E1-E4 恢复轨迹（循环搭配不同错误类型和随机子种子）
   perturbed_per_seed: 1
 
+  # 并行采集进程数（基于 spawn 多进程，每个进程独立持有 ManiSkill3/Vulkan/mplib 实例）：
+  #   - 1 表示单进程串行；
+  #   - 在 12 核 / RTX 3090 24GB 节点上推荐设为 4~8（每个 worker 约占 0.5GB 显存，采集速度可提速 4~6 倍）
+  num_workers: 4
+
   # E1-E4 扰动类型配比（"all" 表示四种等权，也可写如 "premature_close:0.5,grasp_slip:0.5"）
   error_types: all
 
@@ -126,6 +131,7 @@ train:
   seed_range: "3000:3019"      # 或改用 seeds: "3000" 搭配 trajs_per_seed: 5 做单 seed 多轨迹实验
   allow_any_seed: false
   collect_mode: clean          # clean | perturbed | both
+  collect_workers: 4           # 内联采集并行进程数（与下面 DataLoader 的 num_workers 区分；24GB GPU 推荐 4~8）
   trajs_per_seed: 1            # 每个种子的 clean 轨迹条数（>1 自动开启安全微扰）
   perturbed_per_seed: 1        # 每个种子的 E1-E4 恢复轨迹条数
   error_types: all

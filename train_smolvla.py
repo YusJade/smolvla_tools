@@ -810,6 +810,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--split", default="train", choices=["train", "eval"])
     p.add_argument("--allow-any-seed", action="store_true", help="Bypass TRAJ train/eval split seed bounds")
     p.add_argument("--collect-mode", default="clean", choices=["clean", "perturbed", "both"])
+    p.add_argument("--collect-workers", type=int, default=1, help="Parallel worker processes for inline collection (recommended 4-8 on 24GB GPU)")
     p.add_argument("--trajs-per-seed", type=int, default=1, help="Clean trajectories per seed (>1 enables jitter)")
     p.add_argument("--perturbed-per-seed", type=int, default=1, help="Perturbed recovery trajectories per seed")
     p.add_argument("--error-types", default="all")
@@ -968,6 +969,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     fixed_value_token=args.fixed_value_token,
                     export_stage=args.export_stage,
                     fps=args.fps,
+                    num_workers=args.collect_workers,
                     traj_root=args.traj_root,
                 )
                 dataset_dir = Path(collection_manifest["lerobot_dir"]).resolve()
