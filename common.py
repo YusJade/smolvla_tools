@@ -152,6 +152,65 @@ def sanitize_tag(text: str) -> str:
     return cleaned.strip("_") or "run"
 
 
+def format_seed_tag(seeds: Sequence[int]) -> str:
+    """Format a seed list into a compact, deterministic filename-safe tag (e.g. `s3000-4000`, `s3000`)."""
+    import hashlib
+
+    vals = [int(s) for s in seeds]
+    if not vals:
+        return "sempty"
+    if len(vals) == 1:
+        return f"s{vals[0]}"
+    # Check if contiguous ascending range
+    if vals == list(range(vals[0], vals[0] + len(vals))):
+        return f"s{vals[0]}-{vals[-1]}"
+    # Check if constant-step ascending range
+    step = vals[1] - vals[0]
+    if step > 1 and vals == list(range(vals[0], vals[-1] + 1, step)):
+        return f"s{vals[0]}-{vals[-1]}x{step}"
+    if len(vals) <= 4:
+        return "s" + "_".join(str(v) for v in vals)
+    digest = hashlib.sha1(",".join(str(v) for v in vals).encode("utf-8")).hexdigest()[:6]
+    return f"s{min(vals)}-{max(vals)}_k{len(vals)}_{digest}"
+
+
+def build_dataset_dir_name(
+    task_id: str,
+    mode: str,
+    seeds: Sequence[int],
+    trajs_per_seed: int = 1,
+    perturbed_per_seed: int = 1,
+    include_value_state: bool = True,
+) -> str:
+    """Build deterministic semantic dataset directory name under `datasets/`.
+
+    Examples:
+      - `StackCube-v1_clean_s3000-4000_n1001_9d`
+      - `StackCube-v1_clean_s3000_t4_n4_9d`
+      - `StackCube-v1_both_s3000_t4p2_n6_9d`
+    """
+    mode_key = str(mode).strip().lower()
+    seed_tag = format_seed_tag(seeds)
+    n_seeds = len(seeds)
+    parts = [sanitize_tag(task_id), sanitize_tag(mode_key), seed_tag]
+
+    if mode_key == "clean":
+        total = n_seeds * max(0, int(trajs_per_seed))
+        if int(trajs_per_seed) > 1:
+            parts.append(f"t{int(trajs_per_seed)}")
+    elif mode_key == "perturbed":
+        total = n_seeds * max(0, int(perturbed_per_seed))
+        if int(perturbed_per_seed) > 1:
+            parts.append(f"p{int(perturbed_per_seed)}")
+    else:
+        total = n_seeds * (max(0, int(trajs_per_seed)) + max(0, int(perturbed_per_seed)))
+        parts.append(f"t{int(trajs_per_seed)}p{int(perturbed_per_seed)}")
+
+    parts.append(f"n{total}")
+    parts.append("9d" if include_value_state else "8d")
+    return "_".join(parts)
+
+
 def make_timestamped_dir(
     base_dir: Path | str,
     task_id: str,

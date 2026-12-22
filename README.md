@@ -25,7 +25,8 @@ smolvla_tools/
 
 - **离散种子**：`--seeds 3000`、`--seeds 3000,3005,3010`、`--seeds 3000-3005,3010`
 - **闭区间范围**：`--seed-range 3000:3019`、`--seed-range 3000:3020:2`
-- **分区检查**：默认遵守 `TRAJ` 的 split 分区（支持 `TRAJ_SEED_SCHEME`）；加 `--allow-any-seed` 可放开任意非负整数种子。
+- **分区检查**：`TRAJ` 默认允许任意非负整数种子（`train`/`eval` 仅作为默认范围和目录标签；如需恢复严格分区校验可设置 `TRAJ_STRICT_SEEDS=1`）。
+- **数据集配置落盘**：每次采集都会在输出目录内同步写入可直接复跑的 `collect_config.yaml`、`collect_config.json` 与 `collection_manifest.json`。
 - **单个 seed 生成多种轨迹**：
   - `clean` 模式：`--trajs-per-seed N`（`N > 1` 时自动开启安全规划微扰 `CleanJitterInterceptor`，对 pre-grasp/lift 高度、抓取 XY/yaw 偏置与夹爪保持步数做有界采样，第 0 条保持标准规划，其余 `N-1` 条生成不同成功轨迹）。
   - `perturbed` 模式：`--perturbed-per-seed M`（循环搭配 E1–E4 扰动与不同随机子种子，仅保留验证恢复成功的轨迹）。
@@ -95,11 +96,19 @@ train:
 每次训练都会自动创建带时间戳的产出目录：
 
 ```
+datasets/
+└── <task>_<mode>_s<seed摘要>[_t<T>][_p<P>]_n<总条数>_<8d|9d>/
+    ├── collect_config.yaml     # 可直接传给 ./run_collect.sh --config 复现采集
+    ├── collect_config.json
+    ├── collection_manifest.json
+    ├── hdf5/
+    └── lerobot_smolvla/
+
 runs/<YYYYMMDD_HHMMSS>_<task>[_<tag>]/
 ├── config.yaml                 # 完整解析后的配置（含数据采集 manifest 与 ID/OOD 测评配置）
 ├── config.json
 ├── train.log                   # 完整控制台日志
-├── dataset/                    # 内联生成时存放 HDF5 与 LeRobot 数据集
+├── dataset -> ../../datasets/<dataset_name>   # 软链指向 datasets/ 中的数据集（同名已存在默认自动复用，可 --force-recollect 重采）
 ├── checkpoints/
 │   ├── step_001000/            # EMA 权重 + smolvla_norm_stats.json
 │   ├── latest -> step_XXXXXX

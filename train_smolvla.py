@@ -40,6 +40,7 @@ from smolvla_tools.collect_dataset import collect_smolvla_dataset
 from smolvla_tools.common import (
     TOOLS_DIR,
     apply_config_defaults,
+    build_dataset_dir_name,
     ensure_traj_on_path,
     infer_dataset_seeds,
     make_timestamped_dir,
@@ -791,8 +792,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-root", default=str(TOOLS_DIR / "runs"), help="Parent directory for timestamped runs")
     p.add_argument("--tag", default=None, help="Optional suffix tag for the timestamped run directory")
 
-    # Dataset source: either reuse --dataset-dir OR generate inline with --seeds / --seed-range
+    # Dataset source: either reuse --dataset-dir OR generate inline into --datasets-root/<semantic_name>/
     p.add_argument("--dataset-dir", default=None, help="Existing LeRobot(smolvla) dataset dir (skips collection)")
+    p.add_argument(
+        "--datasets-root",
+        default=str(TOOLS_DIR / "datasets"),
+        help="Parent directory where inline-collected datasets are saved (default: smolvla_tools/datasets)",
+    )
+    p.add_argument("--dataset-name", default=None, help="Optional custom folder name under --datasets-root")
+    p.add_argument(
+        "--force-recollect",
+        action="store_true",
+        help="Force re-collecting even if matching dataset already exists under --datasets-root",
+    )
     p.add_argument("--seeds", default=None, help="Seeds for inline dataset generation, e.g. '3000' or '3000,3005'")
     p.add_argument("--seed-range", default=None, help="Inclusive seed range 'start:end' for inline generation")
     p.add_argument("--split", default="train", choices=["train", "eval"])
@@ -896,6 +908,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         collection_manifest: Optional[Dict[str, Any]] = None
         inline_seeds: Optional[List[int]] = None
+        dataset_root_for_link: Optional[Path] = None
         if args.dataset_dir:
             dataset_dir = Path(args.dataset_dir).resolve()
             if not dataset_dir.is_dir():
@@ -905,37 +918,62 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not args.seeds and not args.seed_range:
                 raise ValueError("Provide either --dataset-dir OR (--seeds / --seed-range) for inline collection.")
             inline_seeds = parse_seed_spec(seeds=args.seeds, seed_range=args.seed_range)
-            inline_ds_root = run_dir / "dataset"
-            print(
-                f"[train_smolvla] Generating dataset inline for task={task_id}, "
-                f"num_seeds={len(inline_seeds)}, mode={args.collect_mode}, trajs_per_seed={args.trajs_per_seed}",
-                flush=True,
-            )
-            collection_manifest = collect_smolvla_dataset(
-                task=task_id,
-                seeds=inline_seeds,
-                output_root=inline_ds_root,
-                split=args.split,
+            ds_name = args.dataset_name or build_dataset_dir_name(
+                task_id=task_id,
                 mode=args.collect_mode,
+                seeds=inline_seeds,
                 trajs_per_seed=args.trajs_per_seed,
                 perturbed_per_seed=args.perturbed_per_seed,
-                error_types=args.error_types,
-                clean_jitter=args.clean_jitter,
-                clean_jitter_xy=args.clean_jitter_xy,
-                clean_jitter_z=args.clean_jitter_z,
-                clean_jitter_yaw_deg=args.clean_jitter_yaw_deg,
-                clean_jitter_height=args.clean_jitter_height,
-                allow_any_seed=args.allow_any_seed,
-                sim_backend=args.sim_backend,
-                save_video=False,
-                export_lerobot=True,
                 include_value_state=not args.no_value_state,
-                fixed_value_token=args.fixed_value_token,
-                export_stage=args.export_stage,
-                fps=args.fps,
-                traj_root=args.traj_root,
             )
-            dataset_dir = Path(collection_manifest["lerobot_dir"]).resolve()
+            inline_ds_root = (Path(args.datasets_root) / ds_name).resolve()
+            dataset_root_for_link = inline_ds_root
+            cached_lerobot = inline_ds_root / "lerobot_smolvla"
+            if (cached_lerobot / "meta" / "info.json").is_file() and not args.force_recollect:
+                dataset_dir = cached_lerobot
+                manifest_file = inline_ds_root / "collection_manifest.json"
+                if manifest_file.is_file():
+                    collection_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+                print(
+                    f"[train_smolvla] Reusing existing dataset under datasets/: {inline_ds_root} "
+                    "(pass --force-recollect to regenerate)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[train_smolvla] Collecting dataset into {inline_ds_root} "
+                    f"(task={task_id}, num_seeds={len(inline_seeds)}, mode={args.collect_mode}, "
+                    f"trajs_per_seed={args.trajs_per_seed})",
+                    flush=True,
+                )
+                collection_manifest = collect_smolvla_dataset(
+                    task=task_id,
+                    seeds=inline_seeds,
+                    output_root=inline_ds_root,
+                    split=args.split,
+                    mode=args.collect_mode,
+                    trajs_per_seed=args.trajs_per_seed,
+                    perturbed_per_seed=args.perturbed_per_seed,
+                    error_types=args.error_types,
+                    clean_jitter=args.clean_jitter,
+                    clean_jitter_xy=args.clean_jitter_xy,
+                    clean_jitter_z=args.clean_jitter_z,
+                    clean_jitter_yaw_deg=args.clean_jitter_yaw_deg,
+                    clean_jitter_height=args.clean_jitter_height,
+                    allow_any_seed=args.allow_any_seed,
+                    sim_backend=args.sim_backend,
+                    save_video=False,
+                    export_lerobot=True,
+                    include_value_state=not args.no_value_state,
+                    fixed_value_token=args.fixed_value_token,
+                    export_stage=args.export_stage,
+                    fps=args.fps,
+                    traj_root=args.traj_root,
+                )
+                dataset_dir = Path(collection_manifest["lerobot_dir"]).resolve()
+
+            # Symlink <run_dir>/dataset -> <datasets_root>/<ds_name> for traceability without duplicating disk usage
+            update_symlink(run_dir / "dataset", inline_ds_root)
 
         eval_specs = _resolve_eval_specs(args, dataset_dir=dataset_dir, inline_seeds=inline_seeds)
         best_metric_mode = _select_best_metric_mode(args.best_metric, eval_specs)

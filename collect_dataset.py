@@ -384,6 +384,52 @@ def collect_smolvla_dataset(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+
+    # Save runnable collect_config.yaml + collect_config.json alongside the dataset
+    import yaml
+
+    is_contiguous = (
+        len(validated_seeds) > 1
+        and validated_seeds == list(range(validated_seeds[0], validated_seeds[0] + len(validated_seeds)))
+    )
+    collect_cfg_section: Dict[str, Any] = {
+        "split": split,
+        "allow_any_seed": bool(allow_any_seed),
+        "mode": mode_key,
+        "trajs_per_seed": int(trajs_per_seed),
+        "perturbed_per_seed": int(perturbed_per_seed),
+        "error_types": error_types,
+        "clean_jitter": use_clean_jitter,
+        "clean_jitter_xy": float(clean_jitter_xy),
+        "clean_jitter_z": float(clean_jitter_z),
+        "clean_jitter_yaw_deg": float(clean_jitter_yaw_deg),
+        "clean_jitter_height": float(clean_jitter_height),
+        "max_attempts_per_traj": int(max_attempts_per_traj),
+        "save_video": bool(save_video),
+        "no_export_lerobot": not bool(export_lerobot),
+        "no_value_state": not bool(include_value_state),
+        "fixed_value_token": float(fixed_value_token),
+        "export_stage": export_stage,
+    }
+    if is_contiguous:
+        collect_cfg_section["seed_range"] = f"{validated_seeds[0]}:{validated_seeds[-1]}"
+    else:
+        collect_cfg_section["seeds"] = ",".join(str(s) for s in validated_seeds)
+
+    collect_cfg_doc: Dict[str, Any] = {
+        "task": task_id,
+        "sim_backend": sim_backend,
+        "fps": int(fps),
+        "collect": collect_cfg_section,
+    }
+    (out_root / "collect_config.json").write_text(
+        json.dumps(collect_cfg_doc, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (out_root / "collect_config.yaml").write_text(
+        yaml.safe_dump(collect_cfg_doc, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
     return manifest
 
 

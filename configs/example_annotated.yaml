@@ -1,0 +1,237 @@
+# ==============================================================================
+# smolvla_tools 完整示例配置文件（带详细中文说明）
+# ==============================================================================
+# 用法示例：
+#   1) 数据采集：
+#      ./run_collect.sh --config configs/example_annotated.yaml --output-dir ./datasets/my_ds
+#   2) 启动训练（CLI 参数优先级高于本文件，可随时临时覆盖任意字段）：
+#      ./run_train.sh --config configs/example_annotated.yaml --pretrained "$SMOLVLA_BASE_DIR" --tag exp1
+#   3) 启动测评：
+#      ./run_eval.sh --config configs/example_annotated.yaml --checkpoint-dir runs/<RUN_DIR>/checkpoints/best
+#
+# 注意：
+#   - 顶层字段对 collect / train / eval 三个子段均生效；子段内同名字段会覆盖顶层字段。
+#   - 命令行显式传入的参数永远覆盖 YAML（且传入 --seeds 时会自动覆盖 YAML 中的 seed_range，不会误合并）。
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 全局公共参数（collect / train / eval 共享默认值）
+# ------------------------------------------------------------------------------
+# ManiSkill 任务名，当前支持 TRAJ 内置规划器任务：
+#   - "StackCube-v1"    （红方块叠绿方块）
+#   - "PlugCharger-v1"  （充电头插插座）
+task: StackCube-v1
+
+# 仿真后端：
+#   - "auto"      : 优先使用真实 ManiSkill3（GPU/Vulkan），不可用时报错
+#   - "maniskill" : 强制使用真实 ManiSkill3
+#   - "mock"      : 无 GPU 本地运动学仿真（仅用于冒烟测试脚本与产出结构）
+sim_backend: auto
+
+# 视频录制与 LeRobot 数据集导出的帧率（FPS）
+fps: 20
+
+# 可选：显式指定 TRAJ 仓库根目录；省略时自动查找环境变量 TRAJ_ROOT 或同级目录 ../TRAJ
+# traj_root: /root/TRAJ
+
+
+# ------------------------------------------------------------------------------
+# 1. 独立数据采集配置（供 collect_dataset.py / run_collect.sh 读取）
+# ------------------------------------------------------------------------------
+collect:
+  # 种子分区标签：
+  #   - "train" / "eval" 仅作为默认范围（3000:4000 / 5000:6000）和目录标签；
+  #   - TRAJ 默认已放开任意非负整数 seed（如需恢复严格分区校验可设环境变量 TRAJ_STRICT_SEEDS=1）
+  split: train
+
+  # 种子指定方式（二选一，或组合使用）：
+  #   - seed_range: 闭区间 "start:end" 或 "start:end:step"，例如 "3000:3019" 或 "0:19"
+  #   - seeds     : 离散列表，支持逗号和短横线，例如 "3000" 或 "0,5,10-12"
+  seed_range: "3000:3019"
+  # seeds: "3000"
+
+  # 仅当显式开启 TRAJ_STRICT_SEEDS=1 时用于放开区间限制（默认无需设置）
+  allow_any_seed: false
+
+  # 采集模式：
+  #   - "clean"     : 仅采集洁净专家成功轨迹
+  #   - "perturbed" : 仅采集 E1-E4 物理扰动 + 验证恢复成功轨迹
+  #   - "both"      : 对同一组种子同时采集 clean 与 perturbed 轨迹
+  mode: clean
+
+  # [单 seed 多轨迹 - clean 模式]
+  # 每个种子采集多少条 clean 轨迹：
+  #   - 设为 1：每个种子 1 条标准确定性专家轨迹
+  #   - 设为 >1（如 4）：第 0 条保持标准规划，其余 N-1 条自动开启安全规划微扰（CleanJitterInterceptor），
+  #     在同一初始场景下生成多条动作路径各不相同的验证成功轨迹
+  trajs_per_seed: 1
+
+  # [单 seed 多轨迹 - perturbed 模式]
+  # 当 mode 为 "perturbed" 或 "both" 时，每个种子采集多少条 E1-E4 恢复轨迹（循环搭配不同错误类型和随机子种子）
+  perturbed_per_seed: 1
+
+  # E1-E4 扰动类型配比（"all" 表示四种等权，也可写如 "premature_close:0.5,grasp_slip:0.5"）
+  error_types: all
+
+  # clean 微扰幅度上限（仅在 trajs_per_seed > 1 或显式 clean_jitter: true 时生效）
+  clean_jitter_xy: 0.004       # 预抓取/抓取 XY 平面微偏置上限（米）
+  clean_jitter_z: 0.003        # 放置对齐 Z 微偏置上限（米）
+  clean_jitter_yaw_deg: 4.0    # 抓取偏航角（yaw）微扰上限（度）
+  clean_jitter_height: 0.015   # pre-grasp / lift 高度微扰上限（米）
+
+  # 单条轨迹规划或恢复失败时的最大重试次数（每次重试更换随机子种子）
+  max_attempts_per_traj: 6
+
+  # 是否在采集 HDF5 时顺便输出原始单视角 MP4（一般训练采集无需开启，省磁盘与时间）
+  save_video: false
+
+  # 状态维度选择：
+  #   - false（默认）: 导出 9D observation.state = [q1..q7, gripper, v_t]，与 TRAJ SmolVLA 兼容
+  #   - true         : 导出 8D observation.state = [q1..q7, gripper]，不含 value token
+  no_value_state: false
+  fixed_value_token: 1.0
+
+
+# ------------------------------------------------------------------------------
+# 2. SmolVLA 训练配置（供 train_smolvla.py / run_train.sh 读取）
+#    每次训练自动产出带时间戳的目录：
+#      <output_root>/<YYYYMMDD_HHMMSS>_<task>[_<tag>]/
+#        ├── config.yaml / config.json      # 本次完整解析后的配置快照
+#        ├── train.log                      # 完整控制台日志
+#        ├── dataset/                       # 内联采集时生成的 HDF5 与 LeRobot 数据集
+#        ├── checkpoints/                   # step_XXXXXX/ + latest / best 软链
+#        ├── metrics/                       # loss_history.jsonl + loss_curve.png + eval_history.json
+#        └── evals/{id,ood}/                # 周期性分布内/分布外测评摘要与可选视频
+# ------------------------------------------------------------------------------
+train:
+  # 训练产出根目录（相对路径基于当前工作目录，默认 smolvla_tools/runs）
+  # output_root: ./runs
+
+  # 可选目录后缀标签，例如设 "exp1" 则目录名为 20261222_153000_StackCube-v1_exp1
+  # tag: exp1
+
+  # --- 数据来源（两种方式二选一）---
+  # 方式 A：复用已有 LeRobot(smolvla) 数据集目录（取消注释后将跳过内联采集）
+  # dataset_dir: ./datasets/my_ds/lerobot_smolvla
+
+  # 方式 B：训练前按种子范围自动内联采集并保存到 datasets/<语义命名>/（同时保存 collect_config.yaml）
+  #   - 命名格式：<task>_<mode>_s<seed摘要>[_t<T>][_p<P>]_n<总条数>_<8d|9d>
+  #     例：datasets/StackCube-v1_clean_s3000-4000_n1001_9d/
+  #   - 若该目录下已存在完整的 lerobot_smolvla 数据集，默认自动复用跳过重采；加 force_recollect: true 强制重采
+  #   - 本次训练目录 runs/<ts>_.../dataset 会自动建立软链指向该数据集目录
+  # datasets_root: ./datasets
+  # dataset_name: my_custom_dataset_name
+  force_recollect: false
+  split: train
+  seed_range: "3000:3019"      # 或改用 seeds: "3000" 搭配 trajs_per_seed: 5 做单 seed 多轨迹实验
+  allow_any_seed: false
+  collect_mode: clean          # clean | perturbed | both
+  trajs_per_seed: 1            # 每个种子的 clean 轨迹条数（>1 自动开启安全微扰）
+  perturbed_per_seed: 1        # 每个种子的 E1-E4 恢复轨迹条数
+  error_types: all
+  no_value_state: false        # false=9D state（推荐，与 TRAJ 对齐），true=8D state
+  fixed_value_token: 1.0
+
+  # --- 预训练模型与微调策略 ---
+  # 基础权重：HuggingFace ID 或本地预下载目录（推荐配合 source .env.smolvla 传 --pretrained "$SMOLVLA_BASE_DIR"）
+  pretrained: lerobot/smolvla_base
+  # 可选：从已有阶段 checkpoint 热启动（会覆盖 pretrained）
+  # init_from: ./runs/<PREV_RUN>/checkpoints/best
+
+  # 是否对冻结的 SmolVLM2 主干挂载 PEFT LoRA（默认 false，仅训练 ~100M Action Expert + state_proj，显存更省）
+  use_vlm_lora: false
+  lora_r: 8
+  lora_alpha: 16
+
+  # --- 优化器与训练超参 ---
+  steps: 4000                  # 总优化器更新步数
+  batch_size: 8                # 单步 micro-batch 大小（24GB 3090 可适当调大到 16~32；8GB 3050 建议 8）
+  grad_accum: 4                # 梯度累积步数（有效 batch = batch_size * grad_accum = 32）
+  lr: 1.0e-4                   # 峰值学习率（Cosine 衰减到 0.1 * lr）
+  weight_decay: 1.0e-2
+  grad_clip_norm: 1.0
+  warmup_steps: 300            # 线性 warmup 步数
+  ema_decay: 0.99              # EMA 权重滑动平均衰减率（保存 ckpt 时自动导出 EMA 权重；设 0 关闭）
+  chunk_size: 50               # SmolVLA 预测的动作块长度
+  action_horizon_exec: 8       # 测评时每次执行动作块的前 K 步再重规划
+  num_workers: 2               # DataLoader 工作进程数
+  seed: 42                     # PyTorch / NumPy 训练随机种子
+
+  # --- 日志、画图与 Checkpoint 管理 ---
+  log_interval: 50             # 每隔多少步打印一行 loss / lr / sec_per_step / peak_vram
+  plot_interval: 200           # 每隔多少步刷新一次 metrics/loss_curve.png
+  smooth_window: 25            # 损失曲线滑动平均窗口大小
+  save_interval: 1000          # 每隔多少步保存一次 checkpoints/step_XXXXXX/（含 smolvla_norm_stats.json）
+
+  # checkpoints/best 软链选择指标：
+  #   - "auto" : 有 OOD 测评按 OOD 成功率；无 OOD 有 ID 按 ID 成功率；都没开按最低 loss
+  #   - "ood"  : 严格按分布外（OOD）成功率最高
+  #   - "id"   : 严格按分布内（ID）成功率最高
+  #   - "loss" : 严格按训练 loss 最低
+  best_metric: auto
+
+  # --- 训练中周期性【分布内（ID）】测评 ---
+  # 用于监控模型是否已经拟合训练种子；结果会写入 metrics/eval_history.json 并画在 loss_curve.png 上
+  id_eval:
+    enabled: true              # true 开启 / false 关闭
+    interval: 1000             # 每隔多少步测一次（0 也表示关闭）
+    # seeds / seed_range 留空时，自动从本次训练集种子（或 --dataset-dir 的 meta/episodes.jsonl）抽取前 max_episodes 个
+    # seeds: "3000,3001,3002"
+    # seed_range: "3000:3004"
+    max_episodes: 10           # 自动抽种时的最大评估种子数
+    save_video: false          # 是否为训练中 ID 测评保存双视角 HUD 视频（开启会略增耗时与磁盘）
+    inject_perturbation: false # 是否在 ID 测评中注入在线对抗扰动（默认 false 测 nominal）
+
+  # --- 训练中周期性【分布外（OOD）】测评 ---
+  # 用于监控模型在未见过的 held-out 种子上的泛化能力
+  ood_eval:
+    enabled: true              # true 开启 / false 关闭
+    interval: 1000             # 每隔多少步测一次（0 也表示关闭）
+    seed_range: "5000:5009"    # 分布外测评种子区间（也可用 seeds: "5000,5003,5010"）
+    max_episodes: 0            # 0 表示跑完上面指定的全部种子；>0 表示最多截取前 N 个
+    save_video: false          # 是否保存 OOD 测评双视角 HUD 视频
+    inject_perturbation: false # 是否注入在线对抗扰动
+
+
+# ------------------------------------------------------------------------------
+# 3. 独立测评与可视化视频配置（供 eval_smolvla.py / run_eval.sh 读取）
+#    输出目录：<output_root>/<YYYYMMDD_HHMMSS>_<task>[_<tag>]/
+#      ├── config.yaml / config.json
+#      ├── eval_summary.json / _result.txt
+#      ├── videos/
+#      │   ├── ep_0000_seed_5000_SUCCESS.mp4   # 双视角并排 (Exterior | Wrist) + 顶部 HUD 状态栏
+#      │   └── overview_all_episodes.mp4       # 所有种子拼接总览视频
+#      └── trajectories/                       # 当 save_hdf5: true 时保存每条轨迹 HDF5
+# ------------------------------------------------------------------------------
+eval:
+  # 测评输出根目录（默认 smolvla_tools/evals）
+  # output_root: ./evals
+
+  # 策略后端：正式测评用 "smolvla"；无 GPU 冒烟可用 "scripted"
+  policy_backend: smolvla
+
+  # 待测评的 SmolVLA checkpoint 目录（通常在命令行通过 --checkpoint-dir 传入）
+  # checkpoint_dir: ./runs/<RUN_DIR>/checkpoints/best
+
+  # 测评种子分区与种子列表
+  split: eval
+  seed_range: "5000:5009"      # 也可改用 seeds: "5000,5003,5010"
+  allow_any_seed: false        # 设为 true 可在 eval 脚本里直接测训练种子（如 3000）或任意自定义种子
+
+  # 推理参数（需与训练时一致）
+  action_horizon_exec: 8       # 每次推理动作块执行前 K 步
+  no_value_state: false        # false=9D state，true=8D state（需与训练一致）
+  value_token: 1.0             # 9D state 推理时注入的目标 value 条件（正常成功执行为 1.0）
+
+  # 在线对抗扰动恢复测评（可选）
+  inject_perturbation: false   # true 时在夹爪抓住物体后强制注入扰动，测策略自主恢复率
+  perturbation_mode: open_gripper  # "open_gripper" | "position_jolt"
+  open_gripper_duration: 20    # 强制张开夹爪持续步数
+  open_gripper_start_step: 12  # 最早触发步数
+  open_gripper_max_events: 1   # 单集最多触发几次扰动
+
+  # 可视化视频与轨迹保存
+  no_video: false              # false=生成双视角 HUD MP4；true=不生成视频
+  no_overview_video: false     # false=额外拼接 overview_all_episodes.mp4；true=只保留单集视频
+  panel_size: 256              # 单个相机画面尺寸（256 表示 Exterior 256x256 + Wrist 256x256 并排）
+  save_hdf5: false             # true 时额外保存每条轨迹的 HDF5（便于后续接 PAS-VF 价值可视化）
