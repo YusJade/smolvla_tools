@@ -1,0 +1,61 @@
+# Example unified YAML config for smolvla_tools (CLI flags always override values here)
+task: StackCube-v1
+sim_backend: auto
+fps: 20
+
+collect:
+  split: train
+  seed_range: "3000:3019"
+  mode: clean
+  trajs_per_seed: 1
+  perturbed_per_seed: 1
+  error_types: all
+  clean_jitter_xy: 0.004
+  clean_jitter_z: 0.003
+  clean_jitter_yaw_deg: 4.0
+  clean_jitter_height: 0.015
+
+train:
+  split: train
+  seed_range: "3000:3019"
+  collect_mode: clean
+  trajs_per_seed: 1
+  pretrained: lerobot/smolvla_base
+  steps: 4000
+  batch_size: 8
+  grad_accum: 4
+  lr: 1.0e-4
+  warmup_steps: 300
+  ema_decay: 0.99
+  chunk_size: 50
+  action_horizon_exec: 8
+  save_interval: 1000
+  log_interval: 50
+  plot_interval: 200
+  smooth_window: 25
+  best_metric: auto  # auto (ood > id > loss) | ood | id | loss
+
+  # In-distribution (ID) periodic eval during training
+  # Leave `seeds` and `seed_range` omitted to auto-sample up to `max_episodes` seeds from the training dataset.
+  id_eval:
+    enabled: true
+    interval: 1000
+    max_episodes: 10
+    save_video: false
+    inject_perturbation: false
+
+  # Out-of-distribution (OOD) periodic eval during training
+  ood_eval:
+    enabled: true
+    interval: 1000
+    seed_range: "5000:5009"
+    save_video: false
+    inject_perturbation: false
+
+eval:
+  split: eval
+  seed_range: "5000:5009"
+  policy_backend: smolvla
+  action_horizon_exec: 8
+  value_token: 1.0
+  panel_size: 256

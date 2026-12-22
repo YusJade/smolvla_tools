@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Generated experiment artifacts
+runs/
+evals/
+datasets/
+*.log
+*.mp4
+*.hdf5
+*.h5
+*.parquet
+*.npz

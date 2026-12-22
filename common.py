@@ -1,0 +1,354 @@
+"""Shared helpers for smolvla_tools: TRAJ bootstrap, seed parsing, configs, timestamps, logging."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Any, Dict, Iterator, List, Optional, Sequence, TextIO
+import yaml
+
+TOOLS_DIR = Path(__file__).resolve().parent
+WORKSPACE_ROOT = TOOLS_DIR.parent
+DEFAULT_TRAJ_ROOT = WORKSPACE_ROOT / "TRAJ"
+
+
+def ensure_traj_on_path(traj_root: Optional[Path | str] = None) -> Path:
+    """Ensure the TRAJ repository root is importable without modifying TRAJ itself."""
+    root = Path(traj_root) if traj_root else Path(os.environ.get("TRAJ_ROOT", DEFAULT_TRAJ_ROOT))
+    root = root.resolve()
+    if not (root / "traj").is_dir():
+        raise FileNotFoundError(
+            f"Could not locate TRAJ package under '{root}'. Set --traj-root or TRAJ_ROOT."
+        )
+    root_str = str(root)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    return root
+
+
+def parse_seed_spec(
+    seeds: Optional[str] = None,
+    seed_range: Optional[str] = None,
+    default_seeds: Optional[Sequence[int]] = None,
+) -> List[int]:
+    """Parse flexible seed specs into an ordered, deduplicated list of ints.
+
+    Supported formats:
+      - ``--seeds "3000"`` -> ``[3000]``
+      - ``--seeds "3000,3005,3010"`` -> ``[3000, 3005, 3010]``
+      - ``--seeds "3000-3002,3010"`` -> ``[3000, 3001, 3002, 3010]``
+      - ``--seed-range "3000:3005"`` (inclusive) -> ``[3000, 3001, 3002, 3003, 3004, 3005]``
+      - ``--seed-range "3000:3010:2"`` (start:end:step, inclusive) -> ``[3000, 3002, ..., 3010]``
+    """
+    result: List[int] = []
+    seen = set()
+
+    def _add(val: int) -> None:
+        v = int(val)
+        if v < 0:
+            raise ValueError(f"Seed must be non-negative, got {v}.")
+        if v not in seen:
+            seen.add(v)
+            result.append(v)
+
+    if seed_range:
+        parts = [p.strip() for p in str(seed_range).split(":") if p.strip() != ""]
+        if len(parts) not in (2, 3):
+            raise ValueError(
+                f"Invalid --seed-range '{seed_range}'. Use 'start:end' or 'start:end:step' (inclusive)."
+            )
+        start = int(parts[0])
+        end = int(parts[1])
+        step = int(parts[2]) if len(parts) == 3 else 1
+        if step <= 0:
+            raise ValueError(f"seed-range step must be positive, got {step}.")
+        if start > end:
+            raise ValueError(f"seed-range start ({start}) cannot exceed end ({end}).")
+        for s in range(start, end + 1, step):
+            _add(s)
+
+    if seeds:
+        for token in str(seeds).split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            if ":" in tok:
+                sub = parse_seed_spec(seed_range=tok)
+                for s in sub:
+                    _add(s)
+            elif "-" in tok and not tok.startswith("-"):
+                lo_s, hi_s = tok.split("-", 1)
+                lo, hi = int(lo_s.strip()), int(hi_s.strip())
+                if lo > hi:
+                    raise ValueError(f"Seed range token '{tok}' has start > end.")
+                for s in range(lo, hi + 1):
+                    _add(s)
+            else:
+                _add(int(tok))
+
+    if not result and default_seeds is not None:
+        for s in default_seeds:
+            _add(int(s))
+
+    if not result:
+        raise ValueError("No seeds specified. Provide --seeds or --seed-range.")
+    return result
+
+
+def validate_seeds_for_split(seeds: Sequence[int], split: str, allow_any_seed: bool = False) -> List[int]:
+    """Validate seeds against TRAJ's split partition unless `allow_any_seed=True`."""
+    ensure_traj_on_path()
+    if allow_any_seed:
+        return [int(s) for s in seeds]
+    from traj.core.seed_manager import validate_seed
+
+    return [validate_seed(int(s), split) for s in seeds]
+
+
+@contextmanager
+def maybe_allow_any_seed(enabled: bool) -> Iterator[None]:
+    """Temporarily relax TRAJ's `validate_seed` without editing TRAJ source files."""
+    if not enabled:
+        yield
+        return
+
+    ensure_traj_on_path()
+    import traj.core.seed_manager as sm
+    import traj.envs.maniskill_env as ms_env
+    import traj.envs.mock_env as mk_env
+
+    orig_sm = sm.validate_seed
+    orig_ms = getattr(ms_env, "validate_seed", None)
+    orig_mk = getattr(mk_env, "validate_seed", None)
+
+    def _passthrough_validate(seed: int, split: str) -> int:
+        val = int(seed)
+        if val < 0:
+            raise ValueError(f"Seed must be non-negative, got {val}.")
+        return val
+
+    sm.validate_seed = _passthrough_validate
+    if orig_ms is not None:
+        ms_env.validate_seed = _passthrough_validate
+    if orig_mk is not None:
+        mk_env.validate_seed = _passthrough_validate
+    try:
+        yield
+    finally:
+        sm.validate_seed = orig_sm
+        if orig_ms is not None:
+            ms_env.validate_seed = orig_ms
+        if orig_mk is not None:
+            mk_env.validate_seed = orig_mk
+
+
+def sanitize_tag(text: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(text).strip())
+    return cleaned.strip("_") or "run"
+
+
+def make_timestamped_dir(
+    base_dir: Path | str,
+    task_id: str,
+    tag: Optional[str] = None,
+    timestamp: Optional[str] = None,
+) -> Path:
+    """Create `<base_dir>/<YYYYMMDD_HHMMSS>_<task>[_<tag>]/` safely."""
+    ts = timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    parts = [ts, sanitize_tag(task_id)]
+    if tag:
+        parts.append(sanitize_tag(tag))
+    run_dir = Path(base_dir) / "_".join(parts)
+    if run_dir.exists():
+        suffix = 1
+        while (Path(base_dir) / f"{'_'.join(parts)}_{suffix:02d}").exists():
+            suffix += 1
+        run_dir = Path(base_dir) / f"{'_'.join(parts)}_{suffix:02d}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir
+
+
+def load_yaml_config(config_path: Optional[str]) -> Dict[str, Any]:
+    if not config_path:
+        return {}
+    path = Path(config_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Config file not found: {path}")
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected YAML mapping in {path}, got {type(data).__name__}.")
+    return data
+
+
+def apply_config_defaults(
+    parser: Any,
+    argv: Optional[Sequence[str]],
+    section: Optional[str] = None,
+) -> Any:
+    """Parse CLI args where `--config <yaml>` supplies defaults overridden by explicit CLI flags.
+
+    Nested dicts inside `section` (e.g. `train.id_eval.interval`) are flattened to
+    `<subkey>_<leaf>` (e.g. `id_eval_interval`) so YAML blocks map cleanly to CLI flags.
+    """
+    pre = parser.parse_known_args(argv)[0]
+    cfg_path = getattr(pre, "config", None)
+    if cfg_path:
+        raw_cfg = load_yaml_config(cfg_path)
+        flat: Dict[str, Any] = {}
+        # Merge top-level scalar keys
+        for k, v in raw_cfg.items():
+            if not isinstance(v, dict):
+                flat[k.replace("-", "_")] = v
+        if section and isinstance(raw_cfg.get(section), dict):
+            for k, v in raw_cfg[section].items():
+                norm_k = k.replace("-", "_")
+                if isinstance(v, dict):
+                    for sub_k, sub_v in v.items():
+                        flat[f"{norm_k}_{sub_k.replace('-', '_')}"] = sub_v
+                else:
+                    flat[norm_k] = v
+        valid_dests = {a.dest for a in parser._actions}
+        defaults = {k: v for k, v in flat.items() if k in valid_dests}
+        # If the user explicitly passed a paired seed flag on CLI (e.g. --seeds),
+        # drop the opposite YAML default (e.g. seed_range) so CLI cleanly overrides YAML.
+        cli_tokens = set(argv) if argv is not None else set(sys.argv[1:])
+        seed_pairs = (
+            ("--seeds", "seed_range"),
+            ("--seed-range", "seeds"),
+            ("--id-eval-seeds", "id_eval_seed_range"),
+            ("--id-eval-seed-range", "id_eval_seeds"),
+            ("--ood-eval-seeds", "ood_eval_seed_range"),
+            ("--ood-eval-seed-range", "ood_eval_seeds"),
+            ("--eval-seeds", "eval_seed_range"),
+            ("--eval-seed-range", "eval_seeds"),
+        )
+        for cli_flag, drop_dest in seed_pairs:
+            if any(tok == cli_flag or tok.startswith(cli_flag + "=") for tok in cli_tokens):
+                defaults.pop(drop_dest, None)
+        parser.set_defaults(**defaults)
+    return parser.parse_args(argv)
+
+
+def infer_dataset_seeds(dataset_dir: Path | str, max_episodes: Optional[int] = None) -> List[int]:
+    """Infer deduplicated training seeds from a LeRobot dataset's metadata or collection manifest."""
+    root = Path(dataset_dir)
+    seeds: List[int] = []
+    seen = set()
+
+    def _add(val: Any) -> None:
+        try:
+            s = int(val)
+        except (TypeError, ValueError):
+            return
+        if s >= 0 and s not in seen:
+            seen.add(s)
+            seeds.append(s)
+
+    # 1) Prefer meta/episodes.jsonl (written by TRAJ's LeRobot exporter)
+    ep_jsonl = root / "meta" / "episodes.jsonl"
+    if ep_jsonl.is_file():
+        with open(ep_jsonl, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "seed" in row:
+                    _add(row["seed"])
+
+    # 2) Fallback: collection_manifest.json in dataset_dir or its parent
+    if not seeds:
+        for cand in (root / "collection_manifest.json", root.parent / "collection_manifest.json"):
+            if cand.is_file():
+                try:
+                    doc = json.loads(cand.read_text(encoding="utf-8"))
+                    for s in doc.get("seeds", []):
+                        _add(s)
+                except Exception:
+                    pass
+                if seeds:
+                    break
+
+    if max_episodes is not None and int(max_episodes) > 0:
+        return seeds[: int(max_episodes)]
+    return seeds
+
+
+def _json_safe(obj: Any) -> Any:
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+def save_run_config(run_dir: Path, payload: Dict[str, Any]) -> None:
+    """Write both `config.json` and `config.yaml` into `run_dir`."""
+    safe = _json_safe(payload)
+    (run_dir / "config.json").write_text(
+        json.dumps(safe, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (run_dir / "config.yaml").write_text(
+        yaml.safe_dump(safe, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+
+
+def update_symlink(link_path: Path, target: Path) -> None:
+    """Atomically point `link_path` to `target` (relative when in same directory)."""
+    rel_target = target.name if target.parent == link_path.parent else str(target.resolve())
+    tmp_link = link_path.with_name(f".{link_path.name}.tmp.{os.getpid()}")
+    if tmp_link.exists() or tmp_link.is_symlink():
+        tmp_link.unlink()
+    os.symlink(rel_target, tmp_link)
+    os.replace(tmp_link, link_path)
+
+
+class TeeStream:
+    """Mirror writes to both original stream and a log file."""
+
+    def __init__(self, primary: TextIO, log_file: TextIO) -> None:
+        self._primary = primary
+        self._log_file = log_file
+
+    def write(self, s: str) -> int:
+        n = self._primary.write(s)
+        self._log_file.write(s)
+        return n
+
+    def flush(self) -> None:
+        self._primary.flush()
+        self._log_file.flush()
+
+    def isatty(self) -> bool:
+        return bool(getattr(self._primary, "isatty", lambda: False)())
+
+
+@contextmanager
+def tee_stdout_to_file(log_path: Path) -> Iterator[None]:
+    """Capture stdout & stderr into `log_path` while still printing live to console."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "a", encoding="utf-8") as fh:
+        orig_out, orig_err = sys.stdout, sys.stderr
+        sys.stdout = TeeStream(orig_out, fh)  # type: ignore[assignment]
+        sys.stderr = TeeStream(orig_err, fh)  # type: ignore[assignment]
+        try:
+            yield
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            sys.stdout = orig_out
+            sys.stderr = orig_err
