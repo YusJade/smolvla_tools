@@ -193,14 +193,24 @@ def _import_smolvla() -> Tuple[Any, Any]:
 
 
 def _apply_optional_vlm_lora(policy: Any, lora_r: int, lora_alpha: int) -> int:
-    from peft import LoraConfig, get_peft_model  # type: ignore
+    """Attach PEFT LoRA adapters in-place to SmolVLM2 text_model without breaking `get_vlm_model()`."""
+    from peft import LoraConfig, inject_adapter_in_model  # type: ignore
 
-    vlm = getattr(getattr(policy, "model", policy), "vlm_with_expert", None)
-    target_mod = getattr(vlm, "vlm", None) if vlm is not None else None
-    if target_mod is None:
-        raise RuntimeError("Could not locate `model.vlm_with_expert.vlm` to attach VLM LoRA.")
-    if hasattr(target_mod, "gradient_checkpointing_enable"):
-        target_mod.gradient_checkpointing_enable()
+    vlm_with_expert = getattr(getattr(policy, "model", policy), "vlm_with_expert", None)
+    if vlm_with_expert is None:
+        raise RuntimeError("Could not locate `model.vlm_with_expert` to attach VLM LoRA.")
+    vlm_model = vlm_with_expert.get_vlm_model() if hasattr(vlm_with_expert, "get_vlm_model") else None
+    text_model = getattr(vlm_model, "text_model", None) if vlm_model is not None else None
+    if text_model is None:
+        raise RuntimeError("Could not locate `model.vlm_with_expert.get_vlm_model().text_model` for VLM LoRA.")
+
+    if hasattr(text_model, "gradient_checkpointing_enable"):
+        text_model.gradient_checkpointing_enable()
+
+    # Keep all base VLM params frozen, then inject LoRA layers in-place on text_model attention projections.
+    for p in vlm_with_expert.vlm.parameters():
+        p.requires_grad = False
+
     lora_cfg = LoraConfig(
         r=int(lora_r),
         lora_alpha=int(lora_alpha),
@@ -208,8 +218,46 @@ def _apply_optional_vlm_lora(policy: Any, lora_r: int, lora_alpha: int) -> int:
         lora_dropout=0.05,
         bias="none",
     )
-    vlm.vlm = get_peft_model(target_mod, lora_cfg)
-    return sum(p.numel() for p in vlm.vlm.parameters() if p.requires_grad)
+    inject_adapter_in_model(lora_cfg, text_model)
+
+    # Ensure only LoRA adapter weights inside VLM are trainable, and allow text_model train mode
+    # while keeping vision_model frozen in eval mode.
+    vlm_with_expert.train_expert_only = False
+    lora_trainable = 0
+    for name, p in text_model.named_parameters():
+        if "lora_" in name:
+            p.requires_grad = True
+            lora_trainable += p.numel()
+        else:
+            p.requires_grad = False
+    return lora_trainable
+
+
+def _save_policy_checkpoint(policy: Any, ckpt_dir: Path, has_vlm_lora: bool) -> None:
+    """Save standard SmolVLAPolicy weights (merging & temporarily unloading in-place LoRA if active)."""
+    if not has_vlm_lora:
+        policy.save_pretrained(ckpt_dir)
+        return
+
+    from peft.tuners.lora import LoraLayer  # type: ignore
+
+    vlm_with_expert = policy.model.vlm_with_expert
+    text_model = vlm_with_expert.get_vlm_model().text_model
+
+    swapped: List[Tuple[Any, str, Any]] = []
+    try:
+        for parent in text_model.modules():
+            for child_name, child in list(parent.named_children()):
+                if isinstance(child, LoraLayer):
+                    child.merge()
+                    base_layer = child.get_base_layer()
+                    setattr(parent, child_name, base_layer)
+                    swapped.append((parent, child_name, child))
+        policy.save_pretrained(ckpt_dir)
+    finally:
+        for parent, child_name, lora_mod in reversed(swapped):
+            setattr(parent, child_name, lora_mod)
+            lora_mod.unmerge()
 
 
 def _resolve_eval_specs(
@@ -723,7 +771,7 @@ def _run_torch_training_loop(
             ckpt_dir = ckpt_root / f"step_{step:06d}"
             ckpt_dir.mkdir(parents=True, exist_ok=True)
             backup = ema.apply_to(policy) if ema is not None else None
-            policy.save_pretrained(ckpt_dir)
+            _save_policy_checkpoint(policy, ckpt_dir, has_vlm_lora=bool(args.use_vlm_lora))
             (ckpt_dir / "smolvla_norm_stats.json").write_text(
                 json.dumps(ds.stats, indent=2) + "\n", encoding="utf-8"
             )
