@@ -149,3 +149,77 @@ def render_loss_curve(
     fig.savefig(output_png, dpi=150, bbox_inches="tight")
     plt.close(fig)
     return output_png
+
+
+def render_rl_curve(
+    history: Sequence[Dict[str, Any]],
+    output_png: Path,
+    title: str = "Residual RL Training (SmolVLA)",
+    eval_history: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Path:
+    """Render Residual RL training curves: episode reward, grasp/success rate, residual norm, and optional eval."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    output_png.parent.mkdir(parents=True, exist_ok=True)
+    if not history:
+        raise ValueError("Cannot render RL curve from empty history.")
+
+    env_steps = np.array([int(r["env_steps"]) for r in history], dtype=np.int64)
+    rewards = np.array([float(r.get("mean_ep_reward", 0.0)) for r in history], dtype=np.float64)
+    grasp_sr = np.array([float(r.get("grasp_rate", 0.0)) * 100.0 for r in history], dtype=np.float64)
+    succ_sr = np.array([float(r.get("success_rate", 0.0)) * 100.0 for r in history], dtype=np.float64)
+    delta_norm = np.array([float(r.get("mean_delta_abs", 0.0)) for r in history], dtype=np.float64)
+
+    has_eval = bool(eval_history)
+    n_rows = 4 if has_eval else 3
+    fig, axes = plt.subplots(
+        n_rows,
+        1,
+        figsize=(9.5, 2.7 * n_rows),
+        sharex=True,
+        layout="constrained",
+    )
+
+    axes[0].plot(env_steps, rewards, color="#1d4ed8", linewidth=1.8, label="Mean Episode Reward")
+    axes[0].set_ylabel("Reward")
+    axes[0].set_title(title, fontsize=12, fontweight="bold")
+    axes[0].grid(True, linestyle="--", alpha=0.35)
+    axes[0].legend(loc="upper left", fontsize=8.5)
+
+    axes[1].plot(env_steps, grasp_sr, color="#d97706", linewidth=1.8, label="Train Grasp Rate (%)")
+    axes[1].plot(env_steps, succ_sr, color="#16a34a", linewidth=2.0, label="Train Success Rate (%)")
+    axes[1].set_ylim(-5, 105)
+    axes[1].set_ylabel("Rate (%)")
+    axes[1].grid(True, linestyle="--", alpha=0.35)
+    axes[1].legend(loc="upper left", fontsize=8.5)
+
+    axes[2].plot(env_steps, delta_norm, color="#7c3aed", linewidth=1.6, label="Mean |Δa|")
+    axes[2].set_ylabel("|Δa|")
+    axes[2].grid(True, linestyle="--", alpha=0.35)
+    axes[2].legend(loc="upper left", fontsize=8.5)
+
+    if has_eval and eval_history:
+        ax_ev = axes[3]
+        for etype, color, marker, label in (
+            ("id", "#16a34a", "s", "ID Eval Success (%)"),
+            ("ood", "#ea580c", "o", "OOD Eval Success (%)"),
+        ):
+            pts = sorted(
+                (int(e.get("env_steps", e.get("step", 0))), float(e["success_rate"]) * 100.0)
+                for e in eval_history
+                if str(e.get("eval_type", "ood")).lower() == etype and float(e.get("success_rate", -1)) >= 0
+            )
+            if pts:
+                ax_ev.plot([p[0] for p in pts], [p[1] for p in pts], marker=marker, color=color, linewidth=2.0, label=label)
+        ax_ev.set_ylim(-5, 105)
+        ax_ev.set_ylabel("Eval (%)")
+        ax_ev.grid(True, linestyle="--", alpha=0.35)
+        ax_ev.legend(loc="upper left", fontsize=8.5)
+
+    axes[-1].set_xlabel("Environment Steps")
+    fig.savefig(output_png, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return output_png

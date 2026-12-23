@@ -1,0 +1,55 @@
+# ==============================================================================
+# Chunk-Level Residual RL（Asymmetric PPO）示例配置文件
+# ==============================================================================
+# 用法：
+#   source /root/TRAJ/.env.smolvla.fish
+#   ./run_residual_rl.sh --config configs/example_residual_rl.yaml \
+#     --base-checkpoint runs/<SFT_RUN>/checkpoints/best --tag res1
+#
+# 测评残差策略：
+#   ./run_eval.sh --task StackCube-v1 \
+#     --checkpoint-dir runs/<SFT_RUN>/checkpoints/best \
+#     --residual-ckpt runs/<RL_RUN>/checkpoints/best.pt \
+#     --seed-range 5000:5019
+# ==============================================================================
+
+task: StackCube-v1
+
+residual_rl:
+  # 冻结的 SmolVLA 基座 checkpoint（也可在命令行用 --base-checkpoint 覆盖）
+  # base_checkpoint: ./runs/<SFT_RUN>/checkpoints/best
+
+  # 动作块残差配置（与 SmolVLA 同步，每 H 步输出整段 H 步残差 ΔA_{t:t+H}）
+  action_horizon_exec: 8
+  arm_scale: 0.10              # 机械臂 7 关节残差幅度上限（弧度）
+  grip_scale: 0.80             # 夹爪指令残差幅度上限
+  wrist_img_size: 64           # 腕部相机输入轻量 CNN 的尺寸
+  hidden_dim: 256
+  init_std: 0.25               # 初始探索标准差（输出层权重初始化为 0）
+  no_value_state: false
+  value_token: 1.0
+
+  # ManiSkill3 GPU 并行仿真与 PPO 超参
+  num_envs: 16                 # RTX 3090 24GB 推荐 16~32
+  sim_backend: auto            # auto -> GPU 上自动用 ManiSkill3 GPU 向量化
+  # seed_range: "3001:3050"    # 留空表示自由随机种子覆盖全分布；填上则限定在固定种子区间定向强化
+  total_env_steps: 200000      # 总交互步数（16 并行环境约 1~2 小时）
+  rollout_chunks: 32           # 每轮 PPO 更新前每个环境采样的动作块数（32*16*8 = 4096 步/轮）
+  ppo_epochs: 4
+  minibatch_size: 128
+  actor_lr: 3.0e-4
+  critic_lr: 5.0e-4
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_coef: 0.2
+  ent_coef: 0.005
+  vf_coef: 0.5
+  l2_coef: 0.01                # 轻量残差 L2 正则，鼓励贴合基座平滑轨迹
+  seed: 42
+
+  # Checkpoint 保存与周期性 ID/OOD 闭环测评（调用 eval_smolvla.py --residual-ckpt）
+  save_interval_updates: 10
+  eval_interval_updates: 20    # 设为 0 关闭周期性子进程测评
+  id_eval_seeds: "3001-3010"
+  ood_eval_seeds: "5000-5019"
+  save_eval_video: false

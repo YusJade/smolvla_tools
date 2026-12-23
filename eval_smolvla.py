@@ -48,6 +48,7 @@ def evaluate_smolvla_seeds(
     seeds: Sequence[int],
     checkpoint_dir: Optional[str],
     output_root: Path | str,
+    residual_ckpt: Optional[str] = None,
     tag: Optional[str] = None,
     split: str = "eval",
     allow_any_seed: bool = False,
@@ -84,14 +85,26 @@ def evaluate_smolvla_seeds(
         raise ValueError("--checkpoint-dir is required when --policy-backend smolvla.")
 
     if policy_backend == "smolvla":
-        from traj.policy.smolvla_local import SmolVLALocalPolicy
+        if residual_ckpt:
+            from smolvla_tools.residual_policy import create_residual_smolvla_policy
 
-        policy = SmolVLALocalPolicy(
-            checkpoint_dir=str(checkpoint_dir),
-            action_horizon_exec=int(action_horizon_exec),
-            value_token=float(value_token),
-            use_value_state=bool(use_value_state),
-        )
+            policy = create_residual_smolvla_policy(
+                base_checkpoint_dir=str(checkpoint_dir),
+                residual_ckpt_path=str(residual_ckpt),
+                action_horizon_exec=int(action_horizon_exec),
+                value_token=float(value_token),
+                use_value_state=bool(use_value_state),
+                traj_root=traj_root,
+            )
+        else:
+            from traj.policy.smolvla_local import SmolVLALocalPolicy
+
+            policy = SmolVLALocalPolicy(
+                checkpoint_dir=str(checkpoint_dir),
+                action_horizon_exec=int(action_horizon_exec),
+                value_token=float(value_token),
+                use_value_state=bool(use_value_state),
+            )
     else:
         policy = create_policy(
             backend=policy_backend,
@@ -122,6 +135,7 @@ def evaluate_smolvla_seeds(
             "policy_name": policy.name,
             "policy_backend": policy_backend,
             "checkpoint_dir": str(checkpoint_dir) if checkpoint_dir else None,
+            "residual_ckpt": str(residual_ckpt) if residual_ckpt else None,
             "split": split,
             "seeds": validated_seeds,
             "allow_any_seed": bool(allow_any_seed),
@@ -333,6 +347,7 @@ def evaluate_smolvla_seeds(
         "task_id": task_id,
         "policy_name": policy.name,
         "checkpoint_dir": str(checkpoint_dir) if checkpoint_dir else None,
+        "residual_ckpt": str(residual_ckpt) if residual_ckpt else None,
         "split": split,
         "mode": mode_label,
         "seeds": validated_seeds,
@@ -378,6 +393,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--traj-root", default=None, help="Path to TRAJ repository root")
     p.add_argument("--task", default="StackCube-v1", help="ManiSkill task: StackCube-v1 or PlugCharger-v1")
     p.add_argument("--checkpoint-dir", default=None, help="Path to SmolVLA checkpoint directory")
+    p.add_argument("--residual-ckpt", default=None, help="Optional trained Residual RL checkpoint (.pt) to apply on top of SmolVLA")
     p.add_argument("--policy-backend", default="smolvla", choices=["smolvla", "scripted", "local", "websocket"])
     p.add_argument("--scripted-behavior", default="always_succeed", choices=["always_succeed", "mixed", "stall", "unrecoverable_fail"])
     p.add_argument("--seeds", default=None, help="Discrete seeds, e.g. '5000,5003,5010' or '5000-5005'")
@@ -412,6 +428,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seeds=seeds,
         checkpoint_dir=args.checkpoint_dir,
         output_root=args.output_root,
+        residual_ckpt=args.residual_ckpt,
         tag=args.tag,
         split=args.split,
         allow_any_seed=args.allow_any_seed,
