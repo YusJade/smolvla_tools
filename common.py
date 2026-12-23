@@ -343,6 +343,111 @@ def infer_dataset_seeds(dataset_dir: Path | str, max_episodes: Optional[int] = N
     return seeds
 
 
+def find_superset_dataset(
+    datasets_root: Path | str,
+    task_id: str,
+    mode: str,
+    target_seeds: Sequence[int],
+    include_value_state: bool = True,
+    trajs_per_seed: int = 1,
+    perturbed_per_seed: int = 1,
+) -> Optional[Dict[str, Any]]:
+    """Find an existing compatible dataset under `datasets_root` whose seeds are a superset of `target_seeds`.
+
+    Matches `task_id`, `mode`, `state_dim` (8D vs 9D), and `trajs_per_seed` / `perturbed_per_seed`,
+    and verifies that `target_seeds` is covered by the candidate's manifest or episodes metadata.
+    Prefers the smallest superset (closest in size to `target_seeds`).
+    """
+    root = Path(datasets_root)
+    if not root.is_dir():
+        return None
+
+    target_set = {int(s) for s in target_seeds}
+    if not target_set:
+        return None
+    mode_key = str(mode).strip().lower()
+    want_state_dim = 9 if include_value_state else 8
+
+    best_match: Optional[Tuple[int, Dict[str, Any]]] = None
+    for cand in sorted(root.iterdir()):
+        if not cand.is_dir():
+            continue
+        lerobot_dir = cand / "lerobot_smolvla"
+        info_path = lerobot_dir / "meta" / "info.json"
+        ep_path = lerobot_dir / "meta" / "episodes.jsonl"
+        if not (info_path.is_file() and ep_path.is_file()):
+            continue
+
+        manifest_path = cand / "collection_manifest.json"
+        manifest: Dict[str, Any] = {}
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception:
+                manifest = {}
+
+        try:
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+
+        # Check state_dim (8D vs 9D)
+        st_shape = ((info.get("features") or {}).get("observation.state") or {}).get("shape") or []
+        if st_shape and int(st_shape[0]) != want_state_dim:
+            continue
+
+        # Check task_id & mode from manifest when available
+        if manifest:
+            if str(manifest.get("task_id", "")) != task_id:
+                continue
+            if str(manifest.get("mode", "")).strip().lower() != mode_key:
+                continue
+            if mode_key in ("clean", "both") and int(manifest.get("trajs_per_seed", 1)) < int(trajs_per_seed):
+                continue
+            if mode_key in ("perturbed", "both") and int(manifest.get("perturbed_per_seed", 1)) < int(perturbed_per_seed):
+                continue
+
+        # Read actual seeds present in episodes.jsonl
+        ep_seeds = set()
+        matched_ep_count = 0
+        with open(ep_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                s = int(row.get("seed", -1))
+                if s >= 0:
+                    ep_seeds.add(s)
+                    if s in target_set:
+                        matched_ep_count += 1
+
+        if matched_ep_count == 0:
+            continue
+
+        manifest_seeds = {int(s) for s in manifest.get("seeds", [])} if manifest else set()
+        covered = target_set.issubset(ep_seeds) or (bool(manifest_seeds) and target_set.issubset(manifest_seeds))
+        if not covered:
+            continue
+
+        superset_size = len(manifest_seeds) if manifest_seeds else len(ep_seeds)
+        hit = {
+            "dataset_root": str(cand.resolve()),
+            "lerobot_dir": str(lerobot_dir.resolve()),
+            "manifest": manifest or None,
+            "superset_seed_count": superset_size,
+            "matched_episodes": matched_ep_count,
+            "matched_seeds": sorted(target_set & ep_seeds),
+        }
+        if best_match is None or superset_size < best_match[0]:
+            best_match = (superset_size, hit)
+
+    return best_match[1] if best_match is not None else None
+
+
 def _json_safe(obj: Any) -> Any:
     if isinstance(obj, Path):
         return str(obj)

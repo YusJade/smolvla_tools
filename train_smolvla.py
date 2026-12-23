@@ -42,6 +42,7 @@ from smolvla_tools.common import (
     apply_config_defaults,
     build_dataset_dir_name,
     ensure_traj_on_path,
+    find_superset_dataset,
     infer_dataset_seeds,
     make_timestamped_dir,
     parse_seed_spec,
@@ -85,9 +86,19 @@ class EMAModel:
 
 
 class SmolVLAShardDataset:
-    """PyTorch-compatible Dataset reading LeRobot v2 (`--schema smolvla`) shards."""
+    """PyTorch-compatible Dataset reading LeRobot v2 (`--schema smolvla`) shards.
 
-    def __init__(self, dataset_dir: Path | str, chunk_size: int = 50) -> None:
+    Supports zero-copy seed subsetting (`allowed_seeds`) with automatic `stats` recomputation
+    so narrowing a seed range directly reuses an existing superset dataset without re-collecting.
+    """
+
+    def __init__(
+        self,
+        dataset_dir: Path | str,
+        chunk_size: int = 50,
+        allowed_seeds: Optional[Sequence[int]] = None,
+        max_trajs_per_seed: Optional[int] = None,
+    ) -> None:
         self.root = Path(dataset_dir)
         self.chunk_size = max(1, int(chunk_size))
         self.info = json.loads((self.root / "meta" / "info.json").read_text(encoding="utf-8"))
@@ -98,18 +109,71 @@ class SmolVLAShardDataset:
                 if line.strip():
                     self.episodes_meta.append(json.loads(line))
 
-        self.shard_files = sorted((self.root / "data" / "chunk-000").glob("episode_*.*"))
-        if not self.shard_files:
+        all_shards = sorted((self.root / "data" / "chunk-000").glob("episode_*.*"))
+        if not all_shards:
             raise ValueError(f"No episode shard files found under {self.root / 'data' / 'chunk-000'}.")
 
+        allowed_set = {int(s) for s in allowed_seeds} if allowed_seeds is not None else None
+        per_seed_counts: Dict[int, int] = {}
+        selected_indices: List[int] = []
+        selected_seeds: List[int] = []
+        seen_seeds = set()
+
+        for ep_i, sp in enumerate(all_shards):
+            ep_seed = int(self.episodes_meta[ep_i].get("seed", -1)) if ep_i < len(self.episodes_meta) else -1
+            if allowed_set is not None:
+                if ep_seed not in allowed_set:
+                    continue
+                if max_trajs_per_seed is not None and int(max_trajs_per_seed) > 0:
+                    if per_seed_counts.get(ep_seed, 0) >= int(max_trajs_per_seed):
+                        continue
+            selected_indices.append(ep_i)
+            if ep_seed >= 0:
+                per_seed_counts[ep_seed] = per_seed_counts.get(ep_seed, 0) + 1
+                if ep_seed not in seen_seeds:
+                    seen_seeds.add(ep_seed)
+                    selected_seeds.append(ep_seed)
+
+        if not selected_indices:
+            raise ValueError(
+                f"No episodes matched allowed_seeds filter under {self.root} "
+                f"(total shards={len(all_shards)}, requested_seeds={len(allowed_set or [])})."
+            )
+
+        self.shard_files = [all_shards[i] for i in selected_indices]
+        self.selected_seeds = selected_seeds
         self._episodes: List[Dict[str, Any]] = []
         self._index_map: List[Tuple[int, int]] = []
-        for ep_i, sp in enumerate(self.shard_files):
-            ep_data = self._load_shard(sp, ep_i)
+        for local_i, orig_ep_i in enumerate(selected_indices):
+            ep_data = self._load_shard(all_shards[orig_ep_i], orig_ep_i)
             self._episodes.append(ep_data)
             n = int(ep_data["state"].shape[0])
             for t in range(n):
-                self._index_map.append((ep_i, t))
+                self._index_map.append((local_i, t))
+
+        # Recompute normalization stats strictly on the selected subset when filtered
+        if allowed_set is not None and len(selected_indices) < len(all_shards):
+            self.stats = self._recompute_subset_stats(self._episodes, self.stats)
+
+    @staticmethod
+    def _recompute_subset_stats(episodes: Sequence[Dict[str, Any]], base_stats: Dict[str, Any]) -> Dict[str, Any]:
+        states = np.concatenate([ep["state"] for ep in episodes], axis=0).astype(np.float64)
+        actions = np.concatenate([ep["action"] for ep in episodes], axis=0).astype(np.float64)
+
+        def _calc(arr: np.ndarray) -> Dict[str, List[float]]:
+            return {
+                "mean": np.mean(arr, axis=0).tolist(),
+                "std": np.maximum(np.std(arr, axis=0), 1e-6).tolist(),
+                "min": np.min(arr, axis=0).tolist(),
+                "max": np.max(arr, axis=0).tolist(),
+                "q01": np.quantile(arr, 0.01, axis=0).tolist(),
+                "q99": np.quantile(arr, 0.99, axis=0).tolist(),
+            }
+
+        out = dict(base_stats)
+        out["observation.state"] = _calc(states)
+        out["action"] = _calc(actions)
+        return out
 
     def _load_shard(self, path: Path, ep_i: int) -> Dict[str, Any]:
         task_str = (
@@ -889,6 +953,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Dataset source: either reuse --dataset-dir OR generate inline into --datasets-root/<semantic_name>/
     p.add_argument("--dataset-dir", default=None, help="Existing LeRobot(smolvla) dataset dir (skips collection)")
+    p.add_argument("--filter-seeds", default=None, help="Optional discrete seed filter when reusing a superset --dataset-dir")
+    p.add_argument("--filter-seed-range", default=None, help="Optional inclusive seed range filter ('start:end') when reusing --dataset-dir")
     p.add_argument(
         "--datasets-root",
         default=str(TOOLS_DIR / "datasets"),
@@ -1007,12 +1073,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         collection_manifest: Optional[Dict[str, Any]] = None
         inline_seeds: Optional[List[int]] = None
-        dataset_root_for_link: Optional[Path] = None
+        filter_seeds: Optional[List[int]] = None
+        max_trajs_per_seed_filter: Optional[int] = None
+        superset_info: Optional[Dict[str, Any]] = None
+
         if args.dataset_dir:
             dataset_dir = Path(args.dataset_dir).resolve()
             if not dataset_dir.is_dir():
                 raise FileNotFoundError(f"--dataset-dir not found: {dataset_dir}")
-            print(f"[train_smolvla] Reusing existing dataset: {dataset_dir}", flush=True)
+            if args.filter_seeds or args.filter_seed_range:
+                filter_seeds = parse_seed_spec(seeds=args.filter_seeds, seed_range=args.filter_seed_range)
+                print(
+                    f"[train_smolvla] Reusing dataset with seed filter ({len(filter_seeds)} seeds): {dataset_dir}",
+                    flush=True,
+                )
+            else:
+                print(f"[train_smolvla] Reusing existing dataset: {dataset_dir}", flush=True)
         else:
             if not args.seeds and not args.seed_range:
                 raise ValueError("Provide either --dataset-dir OR (--seeds / --seed-range) for inline collection.")
@@ -1026,7 +1102,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 include_value_state=not args.no_value_state,
             )
             inline_ds_root = (Path(args.datasets_root) / ds_name).resolve()
-            dataset_root_for_link = inline_ds_root
             cached_lerobot = inline_ds_root / "lerobot_smolvla"
             if (cached_lerobot / "meta" / "info.json").is_file() and not args.force_recollect:
                 dataset_dir = cached_lerobot
@@ -1038,44 +1113,83 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "(pass --force-recollect to regenerate)",
                     flush=True,
                 )
+                update_symlink(run_dir / "dataset", inline_ds_root)
             else:
-                print(
-                    f"[train_smolvla] Collecting dataset into {inline_ds_root} "
-                    f"(task={task_id}, num_seeds={len(inline_seeds)}, mode={args.collect_mode}, "
-                    f"trajs_per_seed={args.trajs_per_seed})",
-                    flush=True,
+                superset_hit = (
+                    None
+                    if args.force_recollect
+                    else find_superset_dataset(
+                        datasets_root=args.datasets_root,
+                        task_id=task_id,
+                        mode=args.collect_mode,
+                        target_seeds=inline_seeds,
+                        include_value_state=not args.no_value_state,
+                        trajs_per_seed=args.trajs_per_seed,
+                        perturbed_per_seed=args.perturbed_per_seed,
+                    )
                 )
-                collection_manifest = collect_smolvla_dataset(
-                    task=task_id,
-                    seeds=inline_seeds,
-                    output_root=inline_ds_root,
-                    split=args.split,
-                    mode=args.collect_mode,
-                    trajs_per_seed=args.trajs_per_seed,
-                    perturbed_per_seed=args.perturbed_per_seed,
-                    error_types=args.error_types,
-                    clean_jitter=args.clean_jitter,
-                    clean_jitter_xy=args.clean_jitter_xy,
-                    clean_jitter_z=args.clean_jitter_z,
-                    clean_jitter_yaw_deg=args.clean_jitter_yaw_deg,
-                    clean_jitter_height=args.clean_jitter_height,
-                    allow_any_seed=args.allow_any_seed,
-                    sim_backend=args.sim_backend,
-                    save_video=False,
-                    export_lerobot=True,
-                    include_value_state=not args.no_value_state,
-                    fixed_value_token=args.fixed_value_token,
-                    export_stage=args.export_stage,
-                    fps=args.fps,
-                    num_workers=args.collect_workers,
-                    traj_root=args.traj_root,
-                )
-                dataset_dir = Path(collection_manifest["lerobot_dir"]).resolve()
+                if superset_hit is not None:
+                    superset_info = superset_hit
+                    superset_root = Path(superset_hit["dataset_root"])
+                    dataset_dir = Path(superset_hit["lerobot_dir"])
+                    collection_manifest = superset_hit.get("manifest")
+                    filter_seeds = inline_seeds
+                    if args.collect_mode == "clean":
+                        max_trajs_per_seed_filter = int(args.trajs_per_seed)
+                    elif args.collect_mode == "perturbed":
+                        max_trajs_per_seed_filter = int(args.perturbed_per_seed)
+                    else:
+                        max_trajs_per_seed_filter = int(args.trajs_per_seed) + int(args.perturbed_per_seed)
+                    print(
+                        f"[train_smolvla] Auto-reusing superset dataset (zero re-collection): {superset_root} "
+                        f"-> filtering to {len(inline_seeds)} requested seeds "
+                        f"({superset_hit['matched_episodes']} episodes matched; pass --force-recollect to regenerate)",
+                        flush=True,
+                    )
+                    update_symlink(run_dir / "dataset", superset_root)
+                else:
+                    print(
+                        f"[train_smolvla] Collecting dataset into {inline_ds_root} "
+                        f"(task={task_id}, num_seeds={len(inline_seeds)}, mode={args.collect_mode}, "
+                        f"trajs_per_seed={args.trajs_per_seed})",
+                        flush=True,
+                    )
+                    collection_manifest = collect_smolvla_dataset(
+                        task=task_id,
+                        seeds=inline_seeds,
+                        output_root=inline_ds_root,
+                        split=args.split,
+                        mode=args.collect_mode,
+                        trajs_per_seed=args.trajs_per_seed,
+                        perturbed_per_seed=args.perturbed_per_seed,
+                        error_types=args.error_types,
+                        clean_jitter=args.clean_jitter,
+                        clean_jitter_xy=args.clean_jitter_xy,
+                        clean_jitter_z=args.clean_jitter_z,
+                        clean_jitter_yaw_deg=args.clean_jitter_yaw_deg,
+                        clean_jitter_height=args.clean_jitter_height,
+                        allow_any_seed=args.allow_any_seed,
+                        sim_backend=args.sim_backend,
+                        save_video=False,
+                        export_lerobot=True,
+                        include_value_state=not args.no_value_state,
+                        fixed_value_token=args.fixed_value_token,
+                        export_stage=args.export_stage,
+                        fps=args.fps,
+                        num_workers=args.collect_workers,
+                        traj_root=args.traj_root,
+                    )
+                    dataset_dir = Path(collection_manifest["lerobot_dir"]).resolve()
+                    update_symlink(run_dir / "dataset", inline_ds_root)
 
-            # Symlink <run_dir>/dataset -> <datasets_root>/<ds_name> for traceability without duplicating disk usage
-            update_symlink(run_dir / "dataset", inline_ds_root)
-
-        eval_specs = _resolve_eval_specs(args, dataset_dir=dataset_dir, inline_seeds=inline_seeds)
+        ds = SmolVLAShardDataset(
+            dataset_dir,
+            chunk_size=args.chunk_size,
+            allowed_seeds=filter_seeds,
+            max_trajs_per_seed=max_trajs_per_seed_filter,
+        )
+        effective_train_seeds = ds.selected_seeds if ds.selected_seeds else inline_seeds
+        eval_specs = _resolve_eval_specs(args, dataset_dir=dataset_dir, inline_seeds=effective_train_seeds)
         best_metric_mode = _select_best_metric_mode(args.best_metric, eval_specs)
         print(
             f"[train_smolvla] Periodic evals: "
@@ -1092,6 +1206,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "run_dir": str(run_dir),
             "task_id": task_id,
             "resolved_dataset_dir": str(dataset_dir),
+            "superset_reuse": superset_info,
+            "filtered_seeds": effective_train_seeds if filter_seeds is not None else None,
             "resolved_evals": eval_specs,
             "resolved_best_metric": best_metric_mode,
             "args": vars(args),
@@ -1099,7 +1215,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }
         save_run_config(run_dir, resolved_cfg)
 
-        ds = SmolVLAShardDataset(dataset_dir, chunk_size=args.chunk_size)
         print(
             f"[train_smolvla] Loaded LeRobot dataset: episodes={len(ds.shard_files)}, frames={len(ds)}, "
             f"state_dim={len(ds.stats['observation.state']['mean'])}",
