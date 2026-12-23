@@ -620,11 +620,18 @@ def _run_torch_training_loop(
     if vlm_dir and os.path.isdir(vlm_dir) and hasattr(config, "vlm_model_name"):
         config.vlm_model_name = vlm_dir
 
+    if args.unfreeze_vlm and args.use_vlm_lora:
+        raise ValueError(
+            "Cannot enable both --unfreeze-vlm (full VLM fine-tuning) and --use-vlm-lora (LoRA) at the same time."
+        )
+
     policy_features = dataset_to_policy_features(ds.info["features"])
     config.input_features = {k: v for k, v in policy_features.items() if k != "action"}
     config.output_features = {k: v for k, v in policy_features.items() if k == "action"}
-    config.freeze_vision_encoder = True
-    config.train_expert_only = True
+    config.freeze_vision_encoder = not bool(args.unfreeze_vision_encoder)
+    # Keep VLM frozen by default; --unfreeze-vlm unfreezes VLM text_model+connector,
+    # while --use-vlm-lora keeps base VLM frozen and injects LoRA adapters on text_model.
+    config.train_expert_only = not bool(args.unfreeze_vlm)
     if hasattr(config, "device"):
         config.device = device
 
@@ -671,6 +678,23 @@ def _run_torch_training_loop(
     if args.use_vlm_lora:
         lora_params = _apply_optional_vlm_lora(policy, args.lora_r, args.lora_alpha)
         print(f"[train] Attached VLM LoRA: {lora_params:,} trainable params", flush=True)
+    elif args.unfreeze_vlm or args.unfreeze_vision_encoder:
+        vlm_with_expert = getattr(getattr(policy, "model", policy), "vlm_with_expert", None)
+        vlm_model = vlm_with_expert.get_vlm_model() if vlm_with_expert is not None and hasattr(vlm_with_expert, "get_vlm_model") else None
+        text_model = getattr(vlm_model, "text_model", None) if vlm_model is not None else None
+        if args.unfreeze_vlm and text_model is not None and hasattr(text_model, "gradient_checkpointing_enable"):
+            text_model.gradient_checkpointing_enable()
+        vlm_trainable = (
+            sum(p.numel() for p in vlm_with_expert.vlm.parameters() if p.requires_grad)
+            if vlm_with_expert is not None
+            else 0
+        )
+        print(
+            f"[train] Unfrozen VLM mode: unfreeze_vlm={bool(args.unfreeze_vlm)}, "
+            f"unfreeze_vision_encoder={bool(args.unfreeze_vision_encoder)}, "
+            f"vlm_trainable={vlm_trainable:,} params",
+            flush=True,
+        )
 
     policy.to(device)
     policy.train()
@@ -684,7 +708,28 @@ def _run_torch_training_loop(
         flush=True,
     )
 
-    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
+    if args.vlm_lr is not None and (args.unfreeze_vlm or args.unfreeze_vision_encoder or args.use_vlm_lora):
+        vlm_params: List[Any] = []
+        other_params: List[Any] = []
+        for name, p in policy.named_parameters():
+            if not p.requires_grad:
+                continue
+            if "vlm_with_expert.vlm" in name:
+                vlm_params.append(p)
+            else:
+                other_params.append(p)
+        param_groups = [
+            {"params": other_params, "lr": float(args.lr)},
+            {"params": vlm_params, "lr": float(args.vlm_lr)},
+        ]
+        optimizer = torch.optim.AdamW(param_groups, lr=float(args.lr), weight_decay=args.weight_decay)
+        print(
+            f"[train] Using differential LR: expert_lr={args.lr:.2e} ({sum(p.numel() for p in other_params):,} params), "
+            f"vlm_lr={args.vlm_lr:.2e} ({sum(p.numel() for p in vlm_params):,} params)",
+            flush=True,
+        )
+    else:
+        optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
     ema = EMAModel(policy, decay=args.ema_decay) if args.ema_decay > 0 else None
 
     def _lr_lambda(step: int) -> float:
@@ -887,7 +932,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--chunk-size", type=int, default=50)
     p.add_argument("--action-horizon-exec", type=int, default=8)
     p.add_argument("--num-workers", type=int, default=2)
-    p.add_argument("--use-vlm-lora", action="store_true")
+    p.add_argument("--use-vlm-lora", action="store_true", help="Keep VLM frozen and attach LoRA to text_model q/k/v/o_proj")
+    p.add_argument("--unfreeze-vlm", action="store_true", help="Full fine-tuning of SmolVLM2 text_model + connector (mutually exclusive with --use-vlm-lora)")
+    p.add_argument("--unfreeze-vision-encoder", action="store_true", help="Also unfreeze SigLIP vision_model for end-to-end fine-tuning")
+    p.add_argument("--vlm-lr", type=float, default=None, help="Optional separate peak LR for VLM parameters (e.g. 2e-5 when --unfreeze-vlm)")
     p.add_argument("--lora-r", type=int, default=8)
     p.add_argument("--lora-alpha", type=int, default=16)
     p.add_argument("--seed", type=int, default=42)

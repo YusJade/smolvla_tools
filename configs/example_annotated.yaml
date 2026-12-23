@@ -144,8 +144,15 @@ train:
   # 可选：从已有阶段 checkpoint 热启动（会覆盖 pretrained）
   # init_from: ./runs/<PREV_RUN>/checkpoints/best
 
-  # 是否对冻结的 SmolVLM2 主干挂载 PEFT LoRA（默认 false，仅训练 ~100M Action Expert + state_proj，显存更省）
+  # --- VLM 微调档位（三选一）---
+  # 1) 默认（三项均 false）：冻结全部 VLM，仅全量训练 ~100M Action Expert + state_proj
+  # 2) VLM LoRA（use_vlm_lora: true）：冻结 VLM 主干，在 text_model 的 q/k/v/o_proj 挂 LoRA（~0.8M）
+  # 3) 解冻 VLM 全量微调（unfreeze_vlm: true）：解冻 SmolVLM2 16 层 text_model + connector 全量训练（与 use_vlm_lora 互斥）
+  #    可按需同时开启 unfreeze_vision_encoder: true 解冻 SigLIP 视觉编码器，并建议配更小的 vlm_lr（如 2.0e-5）
   use_vlm_lora: false
+  unfreeze_vlm: false
+  unfreeze_vision_encoder: false
+  # vlm_lr: 2.0e-5             # 可选：为 VLM 参数单独设置较小学习率，防止破坏预训练多模态表征
   lora_r: 8
   lora_alpha: 16
 
