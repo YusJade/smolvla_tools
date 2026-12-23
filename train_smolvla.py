@@ -628,6 +628,8 @@ def _run_torch_training_loop(
     policy_features = dataset_to_policy_features(ds.info["features"])
     config.input_features = {k: v for k, v in policy_features.items() if k != "action"}
     config.output_features = {k: v for k, v in policy_features.items() if k == "action"}
+    config.chunk_size = int(args.chunk_size)
+    config.n_action_steps = min(int(getattr(config, "n_action_steps", args.chunk_size)), int(args.chunk_size))
     config.freeze_vision_encoder = not bool(args.unfreeze_vision_encoder)
     # Keep VLM frozen by default; --unfreeze-vlm unfreezes VLM text_model+connector,
     # while --use-vlm-lora keeps base VLM frozen and injects LoRA adapters on text_model.
