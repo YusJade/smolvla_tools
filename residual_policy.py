@@ -38,14 +38,16 @@ def build_residual_modules(
     arm_scale: float = 0.10,
     grip_scale: float = 0.80,
     img_size: int = 64,
-    priv_dim: int = 28,
+    priv_dim: int = 36,
     hidden_dim: int = 256,
     init_std: float = 0.25,
+    use_dual_cam: bool = True,
+    use_critic_norm: bool = True,
 ) -> Tuple[Any, Any]:
     """Instantiate `(ChunkResidualActor, PrivilegedCritic)` PyTorch modules."""
     torch, nn, F = _import_torch()
 
-    class WristVisualEncoder(nn.Module):
+    class VisualEncoder(nn.Module):
         def __init__(self, out_dim: int = 128) -> None:
             super().__init__()
             self.conv = nn.Sequential(
@@ -77,11 +79,19 @@ def build_residual_modules(
             self.arm_scale = float(arm_scale)
             self.grip_scale = float(grip_scale)
             self.img_size = int(img_size)
+            self.use_dual_cam = bool(use_dual_cam)
             self.act_dim = 8
             self.flat_act_dim = self.action_horizon_exec * self.act_dim
 
-            self.visual = WristVisualEncoder(out_dim=128)
-            in_dim = 128 + 8 + self.flat_act_dim
+            self.visual = VisualEncoder(out_dim=128)
+            if self.use_dual_cam:
+                # Independent encoder for fixed exterior camera (distinct view distribution from wrist cam)
+                self.ext_visual = VisualEncoder(out_dim=128)
+                vis_dim = 256
+            else:
+                self.ext_visual = None
+                vis_dim = 128
+            in_dim = vis_dim + 8 + self.flat_act_dim
             self.mlp = nn.Sequential(
                 nn.Linear(in_dim, hidden_dim),
                 nn.LayerNorm(hidden_dim),
@@ -101,33 +111,64 @@ def build_residual_modules(
             scale_vec = torch.tensor([self.arm_scale] * 7 + [self.grip_scale], dtype=torch.float32)
             self.register_buffer("scale_vec", scale_vec.view(1, 1, 8))
 
-        def _prep_wrist(self, wrist_chw: Any) -> Any:
-            if wrist_chw.shape[-2] != self.img_size or wrist_chw.shape[-1] != self.img_size:
-                wrist_chw = F.interpolate(
-                    wrist_chw,
+        def _prep_img(self, img_chw: Any) -> Any:
+            if img_chw.shape[-2] != self.img_size or img_chw.shape[-1] != self.img_size:
+                img_chw = F.interpolate(
+                    img_chw,
                     size=(self.img_size, self.img_size),
                     mode="bilinear",
                     align_corners=False,
                 )
-            return wrist_chw
+            return img_chw
 
-        def get_dist(self, wrist_chw: Any, qpos8: Any, base_chunk: Any) -> Any:
-            vis = self.visual(self._prep_wrist(wrist_chw))
+        def _prep_wrist(self, wrist_chw: Any) -> Any:
+            return self._prep_img(wrist_chw)
+
+        def _encode_visual(self, wrist_chw: Any, ext_chw: Optional[Any] = None) -> Any:
+            vis_w = self.visual(self._prep_img(wrist_chw))
+            if not self.use_dual_cam:
+                return vis_w
+            if ext_chw is None:
+                vis_e = torch.zeros_like(vis_w)
+            else:
+                vis_e = self.ext_visual(self._prep_img(ext_chw))
+            return torch.cat([vis_e, vis_w], dim=-1)
+
+        def get_dist(
+            self,
+            wrist_chw: Any,
+            qpos8: Any,
+            base_chunk: Any,
+            ext_chw: Optional[Any] = None,
+        ) -> Any:
+            vis = self._encode_visual(wrist_chw, ext_chw=ext_chw)
             flat_base = base_chunk.reshape(base_chunk.shape[0], -1)
             h = self.mlp(torch.cat([vis, qpos8, flat_base], dim=-1))
             mean = torch.tanh(self.mean_head(h))
             std = torch.exp(self.log_std.clamp(-4.0, 0.5)).unsqueeze(0).expand_as(mean)
             return torch.distributions.Normal(mean, std)
 
-        def act_deterministic(self, wrist_chw: Any, qpos8: Any, base_chunk: Any) -> Any:
-            vis = self.visual(self._prep_wrist(wrist_chw))
+        def act_deterministic(
+            self,
+            wrist_chw: Any,
+            qpos8: Any,
+            base_chunk: Any,
+            ext_chw: Optional[Any] = None,
+        ) -> Any:
+            vis = self._encode_visual(wrist_chw, ext_chw=ext_chw)
             flat_base = base_chunk.reshape(base_chunk.shape[0], -1)
             h = self.mlp(torch.cat([vis, qpos8, flat_base], dim=-1))
             raw = torch.tanh(self.mean_head(h)).view(-1, self.action_horizon_exec, 8)
             return raw * self.scale_vec
 
-        def sample_and_log_prob(self, wrist_chw: Any, qpos8: Any, base_chunk: Any) -> Tuple[Any, Any, Any, Any]:
-            dist = self.get_dist(wrist_chw, qpos8, base_chunk)
+        def sample_and_log_prob(
+            self,
+            wrist_chw: Any,
+            qpos8: Any,
+            base_chunk: Any,
+            ext_chw: Optional[Any] = None,
+        ) -> Tuple[Any, Any, Any, Any]:
+            dist = self.get_dist(wrist_chw, qpos8, base_chunk, ext_chw=ext_chw)
             raw_flat = dist.rsample()
             log_prob = dist.log_prob(raw_flat).sum(dim=-1)
             entropy = dist.entropy().sum(dim=-1)
@@ -141,8 +182,9 @@ def build_residual_modules(
             qpos8: Any,
             base_chunk: Any,
             raw_flat: Any,
+            ext_chw: Optional[Any] = None,
         ) -> Tuple[Any, Any]:
-            dist = self.get_dist(wrist_chw, qpos8, base_chunk)
+            dist = self.get_dist(wrist_chw, qpos8, base_chunk, ext_chw=ext_chw)
             log_prob = dist.log_prob(raw_flat).sum(dim=-1)
             entropy = dist.entropy().sum(dim=-1)
             return log_prob, entropy
@@ -150,7 +192,11 @@ def build_residual_modules(
     class PrivilegedCritic(nn.Module):
         def __init__(self) -> None:
             super().__init__()
+            self.use_critic_norm = bool(use_critic_norm)
             in_dim = int(priv_dim) + 8 + int(action_horizon_exec) * 8
+            self.register_buffer("rms_mean", torch.zeros(in_dim, dtype=torch.float32))
+            self.register_buffer("rms_var", torch.ones(in_dim, dtype=torch.float32))
+            self.register_buffer("rms_count", torch.tensor(1e-4, dtype=torch.float32))
             self.net = nn.Sequential(
                 nn.Linear(in_dim, hidden_dim),
                 nn.LayerNorm(hidden_dim),
@@ -161,9 +207,35 @@ def build_residual_modules(
                 nn.Linear(hidden_dim, 1),
             )
 
-        def forward(self, priv_state: Any, qpos8: Any, base_chunk: Any) -> Any:
+        def _concat_inputs(self, priv_state: Any, qpos8: Any, base_chunk: Any) -> Any:
             flat_base = base_chunk.reshape(base_chunk.shape[0], -1)
-            return self.net(torch.cat([priv_state, qpos8, flat_base], dim=-1)).squeeze(-1)
+            return torch.cat([priv_state, qpos8, flat_base], dim=-1)
+
+        @torch.no_grad()
+        def update_norm(self, priv_state: Any, qpos8: Any, base_chunk: Any) -> None:
+            if not self.use_critic_norm:
+                return
+            x = self._concat_inputs(priv_state, qpos8, base_chunk).float()
+            batch_count = float(x.shape[0])
+            if batch_count < 2:
+                return
+            batch_mean = x.mean(dim=0)
+            batch_var = x.var(dim=0, unbiased=False)
+            delta = batch_mean - self.rms_mean
+            tot_count = self.rms_count + batch_count
+            new_mean = self.rms_mean + delta * (batch_count / tot_count)
+            m_a = self.rms_var * self.rms_count
+            m_b = batch_var * batch_count
+            m2 = m_a + m_b + delta.pow(2) * (self.rms_count * batch_count / tot_count)
+            self.rms_mean.copy_(new_mean)
+            self.rms_var.copy_((m2 / tot_count).clamp_min(1e-6))
+            self.rms_count.fill_(float(tot_count.item()))
+
+        def forward(self, priv_state: Any, qpos8: Any, base_chunk: Any) -> Any:
+            x = self._concat_inputs(priv_state, qpos8, base_chunk)
+            if self.use_critic_norm:
+                x = ((x - self.rms_mean) / torch.sqrt(self.rms_var + 1e-6)).clamp(-5.0, 5.0)
+            return self.net(x).squeeze(-1)
 
     return ChunkResidualActor(), PrivilegedCritic()
 
@@ -196,6 +268,8 @@ def load_residual_actor(path: Path | str, device: str = "cpu") -> Tuple[Any, Dic
         img_size=int(meta.get("img_size", 64)),
         priv_dim=int(meta.get("priv_dim", 28)),
         hidden_dim=int(meta.get("hidden_dim", 256)),
+        use_dual_cam=bool(meta.get("use_dual_cam", False)),
+        use_critic_norm=bool(meta.get("use_critic_norm", False)),
     )
     actor.load_state_dict(ckpt["actor_state_dict"])
     actor.to(device)
@@ -262,18 +336,23 @@ def create_residual_smolvla_policy(
             else:
                 base_h = base_chunk[:h]
 
-            wrist = np.asarray(obs["wrist_rgb"])
-            if wrist.ndim == 3 and wrist.shape[-1] == 3:
-                wrist = np.transpose(wrist, (2, 0, 1))
-            wrist_f = wrist.astype(np.float32)
-            if wrist_f.max() > 1.05:
-                wrist_f = wrist_f / 255.0
-            wrist_t = torch.from_numpy(np.clip(wrist_f, 0.0, 1.0)[None, ...]).to(self.device)
+            def _to_img_tensor(arr: Any) -> Any:
+                img = np.asarray(arr)
+                if img.ndim == 3 and img.shape[-1] == 3:
+                    img = np.transpose(img, (2, 0, 1))
+                img_f = img.astype(np.float32)
+                if img_f.max() > 1.05:
+                    img_f = img_f / 255.0
+                return torch.from_numpy(np.clip(img_f, 0.0, 1.0)[None, ...]).to(self.device)
+
+            wrist_t = _to_img_tensor(obs["wrist_rgb"])
+            ext_raw = obs.get("rgb", obs.get("exterior_rgb", obs.get("base_rgb")))
+            ext_t = _to_img_tensor(ext_raw) if ext_raw is not None else None
             qpos_t = torch.from_numpy(np.asarray(obs["qpos"], dtype=np.float32).reshape(1, -1)[:, :8]).to(self.device)
             base_t = torch.from_numpy(base_h[None, :, :8]).to(self.device)
 
             with torch.inference_mode():
-                delta = self.actor.act_deterministic(wrist_t, qpos_t, base_t)[0].detach().cpu().numpy()
+                delta = self.actor.act_deterministic(wrist_t, qpos_t, base_t, ext_chw=ext_t)[0].detach().cpu().numpy()
 
             out = base_h[:, :8] + delta
             out[:, 7] = np.clip(out[:, 7], -1.0, 1.0)

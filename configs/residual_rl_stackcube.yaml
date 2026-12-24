@@ -8,7 +8,7 @@ residual_rl:
 
   # 1) 残差动作块设计（与当前 SFT 对齐）
   action_horizon_exec: 4       # 每 4 步（0.2s）重规划一次，高频视觉微调抓取与放置
-  arm_scale: 0.12              # 机械臂 7 关节残差上限（rad）；若基座已稳定 <=2cm 可缩到 0.08~0.10
+  arm_scale: 0.16              # 机械臂 7 关节残差上限（rad，约 9°/关节），覆盖 OOD 偏差
   grip_scale: 0.80             # 夹爪残差上限，允许 RL 自主纠偏闭合/松开时机
   wrist_img_size: 64           # 腕部相机输入轻量 CNN 分辨率
   hidden_dim: 256

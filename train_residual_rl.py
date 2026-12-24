@@ -139,7 +139,7 @@ def _extract_vec_obs_and_priv(
     wrist_chw = _prep_cam(sdata[wrist_key])
     n_envs = ext_chw.shape[0]
 
-    # 2) 8D qpos: [7 arm joints, mean(2 fingers)]
+    # 2) 8D qpos & 8D qvel: [7 arm joints, mean(2 fingers)]
     raw_qpos = _to_t(unwrapped_env.agent.robot.get_qpos(), dtype=torch.float32)
     if raw_qpos.ndim == 1:
         raw_qpos = raw_qpos.unsqueeze(0)
@@ -147,7 +147,14 @@ def _extract_vec_obs_and_priv(
     grip_q = raw_qpos[:, 7:].mean(dim=-1, keepdim=True)
     qpos8 = torch.cat([arm_q, grip_q], dim=-1)
 
-    # 3) 28D privileged state for Asymmetric Critic
+    raw_qvel = _to_t(unwrapped_env.agent.robot.get_qvel(), dtype=torch.float32)
+    if raw_qvel.ndim == 1:
+        raw_qvel = raw_qvel.unsqueeze(0)
+    arm_dq = raw_qvel[:, :7]
+    grip_dq = raw_qvel[:, 7:].mean(dim=-1, keepdim=True)
+    qvel8 = torch.cat([arm_dq, grip_dq], dim=-1)
+
+    # 3) 36D privileged state for Asymmetric Critic (28D poses/rel/grasp + 8D qvel)
     def _pose7(obj: Any) -> Any:
         p = _to_t(obj.pose.p, dtype=torch.float32)
         q = _to_t(obj.pose.q, dtype=torch.float32)
@@ -173,8 +180,8 @@ def _extract_vec_obs_and_priv(
 
     rel_tcp_a = a7[:, :3] - tcp7[:, :3]
     rel_a_b = b7[:, :3] - a7[:, :3]
-    priv28 = torch.cat([a7, b7, tcp7, rel_tcp_a, rel_a_b, grasped], dim=-1)  # (N, 28)
-    return ext_chw, wrist_chw, qpos8, priv28, (grasped.squeeze(-1) > 0.5)
+    priv36 = torch.cat([a7, b7, tcp7, rel_tcp_a, rel_a_b, grasped, qvel8], dim=-1)  # (N, 36)
+    return ext_chw, wrist_chw, qpos8, priv36, (grasped.squeeze(-1) > 0.5)
 
 
 def _infer_base_smolvla_batch(
@@ -380,17 +387,19 @@ def _run_ppo_residual_rl(
         arm_scale=args.arm_scale,
         grip_scale=args.grip_scale,
         img_size=args.wrist_img_size,
-        priv_dim=28,
+        priv_dim=36,
         hidden_dim=args.hidden_dim,
         init_std=args.init_std,
+        use_dual_cam=True,
+        use_critic_norm=True,
     )
     actor.to(device)
     critic.to(device)
     actor_params = sum(p.numel() for p in actor.parameters())
     critic_params = sum(p.numel() for p in critic.parameters())
     print(
-        f"[residual_rl] Initialized ChunkResidualActor ({actor_params:,} params, H={args.action_horizon_exec}, "
-        f"arm_scale={args.arm_scale}, grip_scale={args.grip_scale}) + PrivilegedCritic ({critic_params:,} params)",
+        f"[residual_rl] Initialized Dual-Cam ChunkResidualActor ({actor_params:,} params, H={args.action_horizon_exec}, "
+        f"arm_scale={args.arm_scale}, grip_scale={args.grip_scale}) + PrivilegedCritic ({critic_params:,} params, priv=36D+RMS)",
         flush=True,
     )
 
@@ -457,8 +466,10 @@ def _run_ppo_residual_rl(
         "arm_scale": float(args.arm_scale),
         "grip_scale": float(args.grip_scale),
         "img_size": int(args.wrist_img_size),
-        "priv_dim": 28,
+        "priv_dim": 36,
         "hidden_dim": int(args.hidden_dim),
+        "use_dual_cam": True,
+        "use_critic_norm": True,
     }
 
     rl_jsonl = metrics_dir / "rl_history.jsonl"
@@ -481,10 +492,11 @@ def _run_ppo_residual_rl(
         while total_env_steps < args.total_env_steps:
             update_idx += 1
             # Rollout buffers (macro-steps: [T, N, ...])
+            buf_ext = torch.zeros((rollout_chunks, num_envs, 3, args.wrist_img_size, args.wrist_img_size), device=device)
             buf_wrist = torch.zeros((rollout_chunks, num_envs, 3, args.wrist_img_size, args.wrist_img_size), device=device)
             buf_qpos = torch.zeros((rollout_chunks, num_envs, 8), device=device)
             buf_base = torch.zeros((rollout_chunks, num_envs, h, 8), device=device)
-            buf_priv = torch.zeros((rollout_chunks, num_envs, 28), device=device)
+            buf_priv = torch.zeros((rollout_chunks, num_envs, 36), device=device)
             buf_raw_act = torch.zeros((rollout_chunks, num_envs, h * 8), device=device)
             buf_logp = torch.zeros((rollout_chunks, num_envs), device=device)
             buf_val = torch.zeros((rollout_chunks, num_envs), device=device)
@@ -496,21 +508,25 @@ def _run_ppo_residual_rl(
             critic.eval()
 
             for step_c in range(rollout_chunks):
-                ext_chw, wrist_chw, qpos8, priv28, grasped_now = _extract_vec_obs_and_priv(
+                ext_chw, wrist_chw, qpos8, priv36, grasped_now = _extract_vec_obs_and_priv(
                     raw_obs, unwrapped, device=device, image_hw=image_hw
                 )
                 base_chunk = _infer_base_smolvla_batch(
                     base_bundle, ext_chw, wrist_chw, qpos8, lang_tokens, lang_mask, horizon=h, device=device
                 )
                 with torch.no_grad():
-                    delta_chunk, raw_flat, logp, _ = actor.sample_and_log_prob(wrist_chw, qpos8, base_chunk)
-                    val = critic(priv28, qpos8, base_chunk)
-                    wrist_small = actor._prep_wrist(wrist_chw)
+                    delta_chunk, raw_flat, logp, _ = actor.sample_and_log_prob(
+                        wrist_chw, qpos8, base_chunk, ext_chw=ext_chw
+                    )
+                    val = critic(priv36, qpos8, base_chunk)
+                    ext_small = actor._prep_img(ext_chw)
+                    wrist_small = actor._prep_img(wrist_chw)
 
+                buf_ext[step_c] = ext_small
                 buf_wrist[step_c] = wrist_small
                 buf_qpos[step_c] = qpos8
                 buf_base[step_c] = base_chunk
-                buf_priv[step_c] = priv28
+                buf_priv[step_c] = priv36
                 buf_raw_act[step_c] = raw_flat
                 buf_logp[step_c] = logp
                 buf_val[step_c] = val
@@ -578,14 +594,14 @@ def _run_ppo_residual_rl(
                 buf_done[step_c] = chunk_done
 
             # Bootstrap value for GAE
-            ext_chw, wrist_chw, qpos8, priv28, _ = _extract_vec_obs_and_priv(
+            ext_chw, wrist_chw, qpos8, priv36, _ = _extract_vec_obs_and_priv(
                 raw_obs, unwrapped, device=device, image_hw=image_hw
             )
             base_next = _infer_base_smolvla_batch(
                 base_bundle, ext_chw, wrist_chw, qpos8, lang_tokens, lang_mask, horizon=h, device=device
             )
             with torch.no_grad():
-                next_val = critic(priv28, qpos8, base_next)
+                next_val = critic(priv36, qpos8, base_next)
 
             advantages = torch.zeros_like(buf_rew)
             last_gae = torch.zeros(num_envs, device=device)
@@ -598,15 +614,19 @@ def _run_ppo_residual_rl(
             returns = advantages + buf_val
 
             # Flatten [T, N, ...] -> [T*N, ...]
+            b_ext = buf_ext.reshape(-1, 3, args.wrist_img_size, args.wrist_img_size)
             b_wrist = buf_wrist.reshape(-1, 3, args.wrist_img_size, args.wrist_img_size)
             b_qpos = buf_qpos.reshape(-1, 8)
             b_base = buf_base.reshape(-1, h, 8)
-            b_priv = buf_priv.reshape(-1, 28)
+            b_priv = buf_priv.reshape(-1, 36)
             b_raw_act = buf_raw_act.reshape(-1, h * 8)
             b_old_logp = buf_logp.reshape(-1)
             b_adv = advantages.reshape(-1)
             b_adv = (b_adv - b_adv.mean()) / (b_adv.std().clamp_min(1e-6))
             b_ret = returns.reshape(-1)
+
+            # Update Critic online RunningMeanStd before PPO epochs
+            critic.update_norm(b_priv, b_qpos, b_base)
 
             actor.train()
             critic.train()
@@ -619,7 +639,9 @@ def _run_ppo_residual_rl(
                 perm = torch.randperm(n_samples, device=device)
                 for start in range(0, n_samples, mb_size):
                     idx = perm[start : start + mb_size]
-                    new_logp, ent = actor.evaluate_actions(b_wrist[idx], b_qpos[idx], b_base[idx], b_raw_act[idx])
+                    new_logp, ent = actor.evaluate_actions(
+                        b_wrist[idx], b_qpos[idx], b_base[idx], b_raw_act[idx], ext_chw=b_ext[idx]
+                    )
                     ratio = torch.exp((new_logp - b_old_logp[idx]).clamp(-10.0, 10.0))
                     surr1 = ratio * b_adv[idx]
                     surr2 = torch.clamp(ratio, 1.0 - args.clip_coef, 1.0 + args.clip_coef) * b_adv[idx]
