@@ -1,0 +1,65 @@
+# Stage 2 热启动 SFT 配置：从 Run B step_020000 继续精调 20k 步（累计 ~13.7 epochs）
+# 目标：将 960 条完整数据集的 Loss 从 0.0086 压入 0.005 以下，消除中段甩飞脱轨
+task: StackCube-v1
+sim_backend: auto
+fps: 20
+
+train:
+  tag: sft_960_vlm1e5_stage2
+  split: train
+  seed_range: "3001:4000"      # 自动零拷贝复用已有 960 条数据集（187,059 帧）
+  collect_mode: clean
+  trajs_per_seed: 1
+  no_value_state: false
+  fixed_value_token: 1.0
+
+  # 从 Run B step_020000 热启动（EMA 权重）
+  pretrained: /root/TRAJ/models/smolvla/smolvla_base
+  init_from: /root/smolvla_tools/runs/20261224_002703_StackCube-v1_sft_960_vlm1e5/checkpoints/step_020000
+  use_vlm_lora: false
+  unfreeze_vlm: true
+  unfreeze_vision_encoder: false
+  lr: 5.0e-5                   # Stage 2 精调学习率（从 5e-5 余弦退火至 5e-6，防止震荡已学表征）
+  vlm_lr: 5.0e-6               # 保持 VLM 1/10 差异化低学习率
+
+  # 有效 batch = 32 * 2 = 64（与 Stage 1 一致，提速 ~15-20% 吞吐）
+  steps: 20000                 # 再刷 ~6.84 epochs -> 累计 ~13.7 epochs
+  batch_size: 32
+  grad_accum: 2
+  warmup_steps: 300
+  weight_decay: 1.0e-2
+  grad_clip_norm: 1.0
+  ema_decay: 0.995
+  num_workers: 4
+  seed: 43
+
+  chunk_size: 20
+  action_horizon_exec: 4
+
+  log_interval: 100
+  plot_interval: 200
+  smooth_window: 100
+  save_interval: 2000
+  best_metric: ood
+
+  id_eval:
+    enabled: true
+    interval: 2000
+    max_episodes: 10
+    save_video: true
+    inject_perturbation: false
+
+  ood_eval:
+    enabled: true
+    interval: 2000
+    seed_range: "2001:2020"
+    save_video: true
+    inject_perturbation: false
+
+eval:
+  split: eval
+  seed_range: "2001:2020"
+  policy_backend: smolvla
+  action_horizon_exec: 4
+  value_token: 1.0
+  panel_size: 256
