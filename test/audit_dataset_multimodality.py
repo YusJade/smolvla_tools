@@ -23,11 +23,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 
-def _load_hdf5_initial_poses(hdf5_dir: Path) -> Dict[int, Dict[str, np.ndarray]]:
-    """Map seed -> initial cubeA_pos / cubeB_pos from HDF5 privileged states if available."""
+def _load_hdf5_grasp_ee_poses(hdf5_dir: Path) -> Dict[int, np.ndarray]:
+    """Map seed -> ee_pose trajectory (T, 7) from HDF5 for zero-cost IK multimodality audit."""
     import h5py
 
-    out: Dict[int, Dict[str, np.ndarray]] = {}
+    out: Dict[int, np.ndarray] = {}
     if not hdf5_dir.exists():
         return out
     for p in sorted(hdf5_dir.rglob("*.hdf5")):
@@ -36,22 +36,8 @@ def _load_hdf5_initial_poses(hdf5_dir: Path) -> Dict[int, Dict[str, np.ndarray]]
                 seed = int(f.attrs.get("seed", -1))
                 if seed < 0:
                     continue
-                rec: Dict[str, np.ndarray] = {}
-                for grp_name in ["privileged", "obs", "state", ""]:
-                    g = f[grp_name] if grp_name and grp_name in f else f
-                    for k_dst, cands in [
-                        ("cubeA_pos", ["cubeA_pos", "cubeA_pose", "target_pos", "target_pose"]),
-                        ("cubeB_pos", ["cubeB_pos", "cubeB_pose", "goal_pos", "goal_pose"]),
-                    ]:
-                        if k_dst in rec:
-                            continue
-                        for ck in cands:
-                            if ck in g:
-                                arr = np.asarray(g[ck][0], dtype=np.float32)
-                                rec[k_dst] = arr[:3]
-                                break
-                if "cubeA_pos" in rec:
-                    out[seed] = rec
+                if "observations/ee_pose" in f:
+                    out[seed] = np.asarray(f["observations/ee_pose"][:], dtype=np.float32)
         except Exception:
             continue
     return out
@@ -155,10 +141,16 @@ def main() -> int:
             }
         )
 
-    # Initial poses for multimodal IK conflict check
-    poses = _load_hdf5_initial_poses(root / "hdf5")
-    missing_seeds = [r["seed"] for r in ep_records if r["seed"] >= 0 and r["seed"] not in poses]
-    if missing_seeds and len(missing_seeds) <= 250:
+    # Load ee_pose from HDF5 so we can compare 7-DoF joint angles at nearly identical 3D grasp points!
+    ee_trajs = _load_hdf5_grasp_ee_poses(root / "hdf5")
+    poses: Dict[int, Dict[str, np.ndarray]] = {}
+    for r in ep_records:
+        s = r["seed"]
+        fc = r["first_close"]
+        if s in ee_trajs and fc >= 0 and fc < len(ee_trajs[s]):
+            poses[s] = {"cubeA_pos": ee_trajs[s][fc, :3], "cubeB_pos": ee_trajs[s][-1, :3]}
+    if not poses:
+        missing_seeds = [r["seed"] for r in ep_records if r["seed"] >= 0][:200]
         try:
             poses.update(_get_initial_poses_from_env(missing_seeds))
         except Exception as exc:
