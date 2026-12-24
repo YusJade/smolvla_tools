@@ -419,6 +419,16 @@ def _run_ppo_residual_rl(
         sim_backend=sim_backend,
         max_episode_steps=max_ep_steps,
     )
+    if sim_backend == "gpu":
+        from mani_skill.vector.wrappers.gymnasium import ManiSkillVectorEnv
+
+        env = ManiSkillVectorEnv(
+            env,
+            num_envs=num_envs,
+            auto_reset=True,
+            ignore_terminations=False,
+            record_metrics=True,
+        )
     unwrapped = env.unwrapped
 
     train_seed_pool: Optional[List[int]] = None
@@ -534,9 +544,20 @@ def _run_ppo_residual_rl(
 
                     done_np = done_t.detach().cpu().numpy()
                     if np.any(done_np):
-                        succ_arr = info_k.get("success", term_t)
+                        final_info = info_k.get("final_info") if isinstance(info_k, dict) else None
+                        if isinstance(final_info, dict):
+                            ep_info = final_info.get("episode")
+                            if isinstance(ep_info, dict) and "success_once" in ep_info:
+                                succ_arr = ep_info["success_once"]
+                            elif "success" in final_info:
+                                succ_arr = final_info["success"]
+                            else:
+                                succ_arr = info_k.get("success", term_t)
+                        else:
+                            succ_arr = info_k.get("success", term_t) if isinstance(info_k, dict) else term_t
                         succ_np = torch.as_tensor(succ_arr).detach().cpu().numpy().reshape(num_envs).astype(bool)
-                        for idx_e in np.where(done_np)[0]:
+                        done_indices = np.where(done_np)[0]
+                        for idx_e in done_indices:
                             recent_ep_rewards.append(float(ep_rewards[idx_e]))
                             recent_ep_grasp.append(1.0 if ep_grasped[idx_e] else 0.0)
                             recent_ep_succ.append(1.0 if succ_np[idx_e] else 0.0)
@@ -545,6 +566,11 @@ def _run_ppo_residual_rl(
                         if sim_backend != "gpu":
                             raw_obs = _reset_env()
                             break
+                        elif train_seed_pool:
+                            s = train_seed_pool[seed_cursor % len(train_seed_pool)]
+                            seed_cursor += 1
+                            done_idx_t = torch.as_tensor(done_indices, dtype=torch.long, device=device)
+                            raw_obs, _ = env.reset(seed=s, options={"env_idx": done_idx_t})
 
                 # Small L2 residual regularization so actor stays smooth near SmolVLA base
                 l2_pen = float(args.l2_coef) * (delta_chunk.pow(2).mean(dim=(1, 2)))

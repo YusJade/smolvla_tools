@@ -1,0 +1,65 @@
+# 推荐 SFT 配置：960 条完整数据 + 差异化低 LR 解冻 VLM + 高频闭环重规划
+task: StackCube-v1
+sim_backend: auto
+fps: 20
+
+train:
+  tag: sft_960_vlm1e5
+  split: train
+  seed_range: "3001:4000"      # 自动零拷贝复用已有 960 条数据集（187,059 帧）
+  collect_mode: clean
+  trajs_per_seed: 1
+  no_value_state: false
+  fixed_value_token: 1.0
+
+  # 模型与微调策略
+  pretrained: /root/TRAJ/models/smolvla/smolvla_base
+  use_vlm_lora: false
+  unfreeze_vlm: true           # 解冻 SmolVLM2 16 层 text_model + connector
+  unfreeze_vision_encoder: false  # 保持 SigLIP 视觉编码器冻结，保护底层视觉特征
+  lr: 1.0e-4                   # Action Expert 学习率
+  vlm_lr: 1.0e-5               # VLM 专属低学习率（Action Expert 的 1/10），防泛化坍塌
+
+  # 训练周期与优化器（effective batch = 16 * 4 = 64 -> ~2,923 steps/epoch）
+  steps: 20000                 # ~6.84 epochs，落在 VLA SFT 5~10 epoch 黄金区间
+  batch_size: 16
+  grad_accum: 4
+  warmup_steps: 500            # 2.5% 步数平滑起步，防止初期梯度冲击 VLM
+  weight_decay: 1.0e-2
+  grad_clip_norm: 1.0
+  ema_decay: 0.995             # 长训平滑 EMA，压低 Flow Matching 采样抖动
+  num_workers: 4
+  seed: 42
+
+  # 动作块与闭环重规划频率
+  chunk_size: 20               # 1.0s 预测窗口，聚焦当前抓取/放置阶段
+  action_horizon_exec: 4       # 每 4 步（0.2s）重规划一次，高频利用腕部相机纠偏
+
+  # 日志、保存与双轨测评
+  log_interval: 100
+  plot_interval: 200
+  smooth_window: 100
+  save_interval: 2000          # 每 2k 步存盘（共 10 个 ckpt，约 9 GB）
+  best_metric: ood             # 明确按 OOD 成功率更新 checkpoints/best
+
+  id_eval:
+    enabled: true
+    interval: 2000
+    max_episodes: 10
+    save_video: true
+    inject_perturbation: false
+
+  ood_eval:
+    enabled: true
+    interval: 2000
+    seed_range: "2001:2020"
+    save_video: true
+    inject_perturbation: false
+
+eval:
+  split: eval
+  seed_range: "2001:2020"
+  policy_backend: smolvla
+  action_horizon_exec: 4
+  value_token: 1.0
+  panel_size: 256

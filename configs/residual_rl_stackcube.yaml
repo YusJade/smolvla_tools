@@ -1,0 +1,42 @@
+# Chunk-Level 纯视觉残差 RL（Asymmetric PPO）推荐配置
+task: StackCube-v1
+
+residual_rl:
+  # 冻结的 SmolVLA 基座 checkpoint（可按需切换为 20261222_190959_StackCube-v1/checkpoints/best）
+  base_checkpoint: /root/smolvla_tools/runs/20261224_002703_StackCube-v1_sft_960_vlm1e5/checkpoints/best
+  # base_checkpoint: /root/smolvla_tools/runs/20261222_190959_StackCube-v1/checkpoints/best
+
+  # 1) 残差动作块设计（与当前 SFT 对齐）
+  action_horizon_exec: 4       # 每 4 步（0.2s）重规划一次，高频视觉微调抓取与放置
+  arm_scale: 0.12              # 机械臂 7 关节残差上限（rad）；若基座已稳定 <=2cm 可缩到 0.08~0.10
+  grip_scale: 0.80             # 夹爪残差上限，允许 RL 自主纠偏闭合/松开时机
+  wrist_img_size: 64           # 腕部相机输入轻量 CNN 分辨率
+  hidden_dim: 256
+  init_std: 0.25               # 初始探索标准差（输出层零初始化，step 0 等价于基座）
+  no_value_state: false
+  value_token: 1.0
+
+  # 2) ManiSkill3 GPU 向量化并行与 PPO 超参
+  sim_backend: gpu             # 开启 ManiSkill3 GPU 向量化并行
+  num_envs: 16                 # RTX 3090 24GB 推荐 16 路并行（显存约 10~14 GB）
+  # seed_range: "3001:3050"    # 默认留空=全分布自由随机种子；若前 20 轮学不动，可先填此行做课程热身
+  total_env_steps: 300000      # 30 万环境步（~73 轮 PPO 更新，16 路 GPU 约 2~2.5 小时）
+  rollout_chunks: 64           # 每轮采样 64 * 16 * 4 = 4,096 环境步（1,024 条宏步样本）
+  ppo_epochs: 4
+  minibatch_size: 128          # 每 epoch 8 个 minibatch
+  actor_lr: 2.0e-4             # 稍保守，防止初期 Critic 未收敛时把基座带偏
+  critic_lr: 5.0e-4            # Critic 学习率高于 Actor，先快速拟合特权状态价值
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_coef: 0.15              # 偏稳健的 PPO 截断幅度，减少策略塌陷
+  ent_coef: 0.005
+  vf_coef: 0.5
+  l2_coef: 0.01                # 轻量残差 L2 正则，鼓励贴合基座平滑轨迹
+  seed: 42
+
+  # 3) 存盘与闭环双轨测评（与 SFT 口径对齐）
+  save_interval_updates: 10
+  eval_interval_updates: 15    # 每 15 轮更新（约 6 万步）做一次真实闭环 ID/OOD 测评
+  id_eval_seeds: "3001-3010"
+  ood_eval_seeds: "2001-2020"
+  save_eval_video: true        # 保存视频以便直观检查抓取/放置纠偏效果
