@@ -1,0 +1,60 @@
+# 单模态一致数据集（规范 yaw [-45,+45] + 确定性最近邻 IK）SmolVLA SFT 配置
+task: StackCube-v1
+sim_backend: auto
+fps: 20
+
+train:
+  tag: sft_960_unimodal
+  split: train
+  dataset_dir: /root/smolvla_tools/datasets/StackCube-v1_clean_s3001-4000_n1000_9d_unimodal/lerobot_smolvla
+  no_value_state: false
+  fixed_value_token: 1.0
+
+  pretrained: /root/TRAJ/models/smolvla/smolvla_base
+  use_vlm_lora: false
+  unfreeze_vlm: true
+  unfreeze_vision_encoder: false
+  lr: 1.0e-4
+  vlm_lr: 1.0e-5
+
+  steps: 20000
+  batch_size: 32
+  grad_accum: 2
+  warmup_steps: 500
+  weight_decay: 1.0e-2
+  grad_clip_norm: 1.0
+  ema_decay: 0.995
+  num_workers: 4
+  seed: 42
+
+  chunk_size: 20
+  action_horizon_exec: 4
+
+  log_interval: 100
+  plot_interval: 200
+  smooth_window: 100
+  save_interval: 2000
+  best_metric: ood
+
+  id_eval:
+    enabled: true
+    interval: 2000
+    seed_range: "3001:3010"
+    max_episodes: 10
+    save_video: true
+    inject_perturbation: false
+
+  ood_eval:
+    enabled: true
+    interval: 2000
+    seed_range: "2001:2020"
+    save_video: true
+    inject_perturbation: false
+
+eval:
+  split: eval
+  seed_range: "2001:2020"
+  policy_backend: smolvla
+  action_horizon_exec: 4
+  value_token: 1.0
+  panel_size: 256
