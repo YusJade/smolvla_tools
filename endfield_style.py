@@ -55,18 +55,19 @@ THEMES: Dict[str, Dict[str, str]] = {
     },
 }
 
-# Dark command bar RGB palette for video HUD & overview title cards
+# Unified light-paper RGB palette for video HUD & overview title cards (eval-media-hud v0.2)
 HUD_RGB: Dict[str, Tuple[int, int, int]] = {
-    "bar_bg": (22, 22, 22),
-    "panel_bg": (34, 34, 34),
-    "canvas_bg": (25, 25, 25),
-    "ink": (237, 237, 237),
-    "ink2": (163, 163, 163),
-    "rule": (53, 53, 53),
-    "chip": (46, 46, 46),
+    "paper": (244, 244, 242),
+    "panel_bg": (255, 255, 255),
+    "bar_bg": (255, 255, 255),
+    "canvas_bg": (244, 244, 242),
+    "ink": (22, 22, 22),
+    "ink2": (92, 92, 92),
+    "rule": (214, 214, 210),
+    "chip": (228, 228, 224),
     "signal": (255, 250, 0),
     "on_signal": (22, 22, 22),
-    "hatch": (44, 44, 44),
+    "hatch": (224, 224, 220),
 }
 
 _FONT_REGISTERED = False
@@ -145,27 +146,12 @@ def draw_figure_chrome(
     meta_right: str,
     theme: str = "light",
 ) -> None:
-    """Draw the Endfield top 3px tri-bar, eyebrow/title header, and 1px hairline rule."""
+    """Draw clean light-paper editorial header and 1px ink divider rule (no neon tri-bar)."""
     from matplotlib.patches import Rectangle
 
     t = get_theme(theme)
-    # 3px-equivalent top tri-color bar (magenta / yellow / mint)
-    bar_h = 0.0065
-    for idx, color in enumerate(TRI_COLORS_HEX):
-        fig.add_artist(
-            Rectangle(
-                (idx / 3.0, 1.0 - bar_h),
-                1.0 / 3.0 + 0.001,
-                bar_h,
-                transform=fig.transFigure,
-                facecolor=color,
-                edgecolor="none",
-                zorder=20,
-                clip_on=False,
-            )
-        )
 
-    # Header eyebrow + bold title + right-aligned tabular metadata
+    # Header eyebrow + bold title + right-aligned monospace metadata
     fig.text(
         0.045,
         0.968,
@@ -199,14 +185,14 @@ def draw_figure_chrome(
             va="top",
         )
 
-    # 1px divider hairline under header
+    # Crisp 1px ink divider hairline under header
     fig.add_artist(
         Rectangle(
-            (0.045, 0.902),
+            (0.045, 0.904),
             0.910,
             0.0016,
             transform=fig.transFigure,
-            facecolor=t["rule"],
+            facecolor=t["ink"],
             edgecolor="none",
             zorder=10,
         )

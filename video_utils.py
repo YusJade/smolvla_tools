@@ -1,13 +1,14 @@
-"""Dual-camera side-by-side Endfield-UI HUD video rendering for SmolVLA evaluation."""
+"""Dual-camera side-by-side light-paper HUD video rendering for SmolVLA evaluation (eval-media-hud v0.2)."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from smolvla_tools.endfield_style import HUD_RGB, SAIRA_BOLD, SAIRA_SEMIBOLD, TRI_COLORS_RGB
+from smolvla_tools.endfield_style import HUD_RGB, SAIRA_BOLD, SAIRA_REGULAR, SAIRA_SEMIBOLD
 
 AnyFont = object
 
@@ -31,11 +32,15 @@ def _ensure_uint8_rgb(img: np.ndarray, target_hw: Tuple[int, int] = (256, 256)) 
     return arr
 
 
-def _load_font(size: int = 14, bold: bool = False) -> AnyFont:
-    primary = [str(SAIRA_BOLD), str(SAIRA_SEMIBOLD)] if bold else [str(SAIRA_SEMIBOLD), str(SAIRA_BOLD)]
+def _load_font(size: int = 12, bold: bool = False) -> AnyFont:
+    primary = (
+        [str(SAIRA_BOLD), str(SAIRA_SEMIBOLD)]
+        if bold
+        else [str(SAIRA_SEMIBOLD), str(SAIRA_REGULAR), str(SAIRA_BOLD)]
+    )
     candidates = primary + [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]
     for candidate in candidates:
@@ -47,17 +52,18 @@ def _load_font(size: int = 14, bold: bool = False) -> AnyFont:
     return ImageFont.load_default()
 
 
-def _load_mono_font(size: int = 12, bold: bool = True) -> AnyFont:
+def _load_mono_font(size: int = 11, bold: bool = True) -> AnyFont:
     """Load a crisp monospace TTF font for zero-jitter tabular step/progress HUD digits."""
     mpl_ttf: List[str] = []
     try:
         import matplotlib
 
         mpl_dir = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
-        if bold:
-            mpl_ttf = [str(mpl_dir / "DejaVuSansMono-Bold.ttf"), str(mpl_dir / "DejaVuSansMono.ttf")]
-        else:
-            mpl_ttf = [str(mpl_dir / "DejaVuSansMono.ttf"), str(mpl_dir / "DejaVuSansMono-Bold.ttf")]
+        mpl_ttf = (
+            [str(mpl_dir / "DejaVuSansMono-Bold.ttf"), str(mpl_dir / "DejaVuSansMono.ttf")]
+            if bold
+            else [str(mpl_dir / "DejaVuSansMono.ttf"), str(mpl_dir / "DejaVuSansMono-Bold.ttf")]
+        )
     except Exception:
         pass
 
@@ -67,8 +73,6 @@ def _load_mono_font(size: int = 12, bold: bool = True) -> AnyFont:
             "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
             "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
             "/usr/share/fonts/truetype/ubuntu/UbuntuMono-B.ttf",
-            "/usr/share/fonts/TTF/MesloLGLDZNerdFontMono-Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
         ]
         if bold
         else [
@@ -76,7 +80,6 @@ def _load_mono_font(size: int = 12, bold: bool = True) -> AnyFont:
             "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
             "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
             "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
-            "/usr/share/fonts/TTF/MesloLGMNerdFontMono-Regular.ttf",
         ]
     )
     for candidate in sys_mono + mpl_ttf:
@@ -94,29 +97,6 @@ def _text_width(draw: ImageDraw.ImageDraw, text: str, font: AnyFont) -> int:
         return int(box[2] - box[0])
     except Exception:
         return int(len(text) * 7)
-
-
-def _draw_tri_bar(draw: ImageDraw.ImageDraw, width: int, height: int = 3) -> None:
-    """Draw the 3px Endfield tri-color strip along the top edge."""
-    seg = width // 3
-    draw.rectangle([0, 0, seg - 1, height - 1], fill=TRI_COLORS_RGB[0])
-    draw.rectangle([seg, 0, seg * 2 - 1, height - 1], fill=TRI_COLORS_RGB[1])
-    draw.rectangle([seg * 2, 0, width - 1, height - 1], fill=TRI_COLORS_RGB[2])
-
-
-def _draw_cut_box(
-    draw: ImageDraw.ImageDraw,
-    x0: int,
-    y0: int,
-    x1: int,
-    y1: int,
-    cut: int,
-    fill: Tuple[int, int, int],
-    outline: Optional[Tuple[int, int, int]] = None,
-) -> None:
-    """Draw a sharp 0-radius box with a single bottom-right chamfer cut."""
-    pts = [(x0, y0), (x1, y0), (x1, y1 - cut), (x1 - cut, y1), (x0, y1)]
-    draw.polygon(pts, fill=fill, outline=outline)
 
 
 def _draw_dashed_rect(
@@ -138,29 +118,43 @@ def _draw_dashed_rect(
         draw.line([(x1, y), (x1, min(y + dash, y1))], fill=color, width=1)
 
 
-def _draw_diagonal_hatch(
+def _draw_status_badge(
     draw: ImageDraw.ImageDraw,
-    x0: int,
-    y0: int,
-    x1: int,
-    y1: int,
-    color: Tuple[int, int, int],
-    spacing: int = 8,
-) -> None:
-    h = y1 - y0
-    for offset in range(-h, (x1 - x0) + h, spacing):
-        ax, ay = x0 + offset, y1
-        bx, by = x0 + offset + h, y0
-        # Clip line to box [x0, x1] x [y0, y1]
-        if bx < x0 or ax > x1:
-            continue
-        if ax < x0:
-            ay -= x0 - ax
-            ax = x0
-        if bx > x1:
-            by += bx - x1
-            bx = x1
-        draw.line([(ax, ay), (bx, by)], fill=color, width=1)
+    bx1: int,
+    by0: int,
+    by1: int,
+    status_text: str,
+    font: AnyFont,
+) -> int:
+    s = str(status_text).upper()
+    tw = _text_width(draw, s, font)
+    dot_extra = 10 if ("SUCCESS" not in s and "FAIL" not in s and "ERROR" not in s) else 0
+    bw = max(66, tw + 16 + dot_extra)
+    bx0 = bx1 - bw
+    if "SUCCESS" in s:
+        draw.rectangle([bx0, by0, bx1, by1], fill=HUD_RGB["signal"], outline=HUD_RGB["ink"])
+        draw.text((bx0 + (bw - tw) // 2, by0 + 2), s, fill=HUD_RGB["on_signal"], font=font)
+    elif "ERROR" in s:
+        draw.rectangle([bx0, by0, bx1, by1], fill=HUD_RGB["panel_bg"], outline=HUD_RGB["ink"])
+        draw.rectangle([bx0, by0, bx0 + 5, by1], fill=HUD_RGB["signal"], outline=HUD_RGB["ink"])
+        draw.text((bx0 + 10, by0 + 2), s, fill=HUD_RGB["ink"], font=font)
+    elif "FAIL" in s:
+        draw.rectangle([bx0, by0, bx1, by1], fill=HUD_RGB["panel_bg"])
+        _draw_dashed_rect(draw, bx0, by0, bx1, by1, HUD_RGB["ink2"])
+        draw.text((bx0 + (bw - tw) // 2, by0 + 2), s, fill=HUD_RGB["ink2"], font=font)
+    else:
+        draw.rectangle([bx0, by0, bx1, by1], fill=HUD_RGB["panel_bg"], outline=HUD_RGB["ink"])
+        draw.rectangle([bx0 + 6, by0 + 5, bx0 + 11, by0 + 10], fill=HUD_RGB["signal"], outline=HUD_RGB["ink"])
+        draw.text((bx0 + 16, by0 + 2), s, fill=HUD_RGB["ink"], font=font)
+    return bx0
+
+
+def _draw_cam_corner_tag(draw: ImageDraw.ImageDraw, x: int, y: int, text: str, font: AnyFont) -> None:
+    w = _text_width(draw, text, font) + 10
+    h = 15
+    draw.rectangle([x, y, x + w, y + h], fill=HUD_RGB["panel_bg"], outline=HUD_RGB["rule"])
+    draw.rectangle([x, y, x + 3, y + h], fill=HUD_RGB["ink"])
+    draw.text((x + 6, y + 2), text, fill=HUD_RGB["ink"], font=font)
 
 
 def compose_dual_cam_frame(
@@ -174,95 +168,66 @@ def compose_dual_cam_frame(
     status_text: str = "RUNNING",
     panel_hw: Tuple[int, int] = (256, 256),
 ) -> np.ndarray:
-    """Compose a side-by-side (Exterior | Wrist) frame with an Endfield dark command-bar HUD."""
+    """Compose a slim 32px light-paper single-row dual-cam HUD frame (mod-16, no tri-bar)."""
     ph, pw = int(panel_hw[0]), int(panel_hw[1])
     ext = _ensure_uint8_rgb(exterior_rgb, (ph, pw))
     wri = _ensure_uint8_rgb(wrist_rgb, (ph, pw))
 
-    hud_h = 50
+    hud_h = 32
     gap = 4
-    # Keep total width/height divisible by 16 for H.264 / libx264 compatibility
-    raw_w = pw * 2 + gap
-    canvas_w = ((raw_w + 15) // 16) * 16
-    raw_h = hud_h + ph
-    canvas_h = ((raw_h + 15) // 16) * 16
+    pad_x = 6
+    cam_y = hud_h + 6
+    canvas_w = ((pad_x * 2 + pw * 2 + gap + 15) // 16) * 16
+    canvas_h = ((cam_y + ph + 6 + 15) // 16) * 16
+    left_x = max(pad_x, (canvas_w - (pw * 2 + gap)) // 2)
 
     canvas = Image.new("RGB", (canvas_w, canvas_h), HUD_RGB["canvas_bg"])
-    canvas.paste(Image.fromarray(ext), (0, hud_h))
-    canvas.paste(Image.fromarray(wri), (pw + gap, hud_h))
+    canvas.paste(Image.fromarray(ext), (left_x, cam_y))
+    canvas.paste(Image.fromarray(wri), (left_x + pw + gap, cam_y))
 
     draw = ImageDraw.Draw(canvas)
-    font_main = _load_font(12, bold=True)
-    font_mono = _load_mono_font(12, bold=True)
+    font_main = _load_font(11, bold=True)
+    font_mono = _load_mono_font(11, bold=True)
     font_mono_sm = _load_mono_font(10, bold=False)
-    font_small = _load_font(10, bold=False)
-    font_badge = _load_font(10, bold=True)
-    font_seal = _load_font(12, bold=True)
+    font_badge = _load_font(9, bold=True)
+    font_tag = _load_mono_font(9, bold=True)
 
-    # Dark command bar + 3px tri-bar along top edge
+    # Slim 32px white single-row header (no tri-bar, no heavy dark banner)
     draw.rectangle([0, 0, canvas_w - 1, hud_h - 1], fill=HUD_RGB["bar_bg"])
-    _draw_tri_bar(draw, canvas_w, height=3)
+    draw.line([(0, hud_h - 1), (canvas_w - 1, hud_h - 1)], fill=HUD_RGB["rule"], width=1)
+    draw.rectangle([0, 0, 4, hud_h - 3], fill=HUD_RGB["ink"])
 
-    # Yellow cut-corner seal [S] on left
-    _draw_cut_box(draw, 8, 7, 26, 25, cut=4, fill=HUD_RGB["signal"])
-    draw.text((13, 8), "S", fill=HUD_RGB["on_signal"], font=font_seal)
-
-    # Primary telemetry line: wide geometric Saira for task/phase, strict monospace for progress digits
     ratio = min(1.0, max(0.0, float(step) / max(1.0, float(max_steps))))
     pct_val = ratio * 100.0
-    cx = 34
-    segs = [
-        (f"{task_id.upper()} | ", font_main, HUD_RGB["ink"], 8),
-        (f"S{seed:04d}", font_mono, HUD_RGB["ink2"], 9),
-        (" | ", font_main, HUD_RGB["ink2"], 8),
-        (f"{step:03d}/{max_steps:03d}", font_mono, HUD_RGB["ink"], 9),
-        (f" ({pct_val:5.1f}%)", font_mono_sm, HUD_RGB["ink2"], 10),
-        (f" | {str(phase).upper()}", font_main, HUD_RGB["ink2"], 8),
-    ]
-    for txt, fnt, col, y_off in segs:
+    cx = 12
+    for txt, fnt, col, y_off in (
+        (task_id.upper(), font_main, HUD_RGB["ink"], 6),
+        (" | ", font_main, HUD_RGB["rule"], 6),
+        (f"S{int(seed):04d}", font_mono, HUD_RGB["ink2"], 8),
+        (" | ", font_main, HUD_RGB["rule"], 6),
+        (f"{int(step):03d}/{int(max_steps):03d}", font_mono, HUD_RGB["ink"], 8),
+        (f" {pct_val:5.1f}%", font_mono_sm, HUD_RGB["ink2"], 9),
+        (f" | {str(phase).upper()}", font_main, HUD_RGB["ink2"], 6),
+    ):
         draw.text((cx, y_off), txt, fill=col, font=fnt)
         cx += _text_width(draw, txt, fnt)
 
-    # Sharp 0-radius Endfield status block on the right (NO red/green pills!)
     status_upper = str(status_text).upper()
-    badge_w = max(74, len(status_upper) * 8 + 18)
-    bx1 = canvas_w - 8
-    bx0 = bx1 - badge_w
-    by0, by1 = 7, 25
-    if "SUCCESS" in status_upper:
-        # Acid yellow fill + deep ink text
-        draw.rectangle([bx0, by0, bx1, by1], fill=HUD_RGB["signal"])
-        draw.text((bx0 + 9, by0 + 2), status_upper, fill=HUD_RGB["on_signal"], font=font_badge)
-    elif "ERROR" in status_upper:
-        # Yellow alert flag + ink outline
-        draw.rectangle([bx0, by0, bx1, by1], fill=HUD_RGB["panel_bg"], outline=HUD_RGB["signal"])
-        draw.rectangle([bx0, by0, bx0 + 5, by1], fill=HUD_RGB["signal"])
-        draw.text((bx0 + 10, by0 + 2), status_upper, fill=HUD_RGB["ink"], font=font_badge)
-    elif "FAIL" in status_upper:
-        # Dashed secondary outline (never red!)
-        draw.rectangle([bx0, by0, bx1, by1], fill=HUD_RGB["panel_bg"])
-        _draw_dashed_rect(draw, bx0, by0, bx1, by1, HUD_RGB["ink2"])
-        draw.text((bx0 + 12, by0 + 2), status_upper, fill=HUD_RGB["ink2"], font=font_badge)
-    else:
-        # Active running: solid crisp ink outline + small yellow tick square
-        draw.rectangle([bx0, by0, bx1, by1], fill=HUD_RGB["panel_bg"], outline=HUD_RGB["ink"])
-        draw.rectangle([bx0 + 6, by0 + 6, bx0 + 11, by0 + 11], fill=HUD_RGB["signal"])
-        draw.text((bx0 + 16, by0 + 2), status_upper, fill=HUD_RGB["ink"], font=font_badge)
+    _draw_status_badge(draw, canvas_w - 8, 6, 22, status_upper, font_badge)
 
-    # Camera sub-label strip
-    draw.line([(0, 29), (canvas_w - 1, 29)], fill=HUD_RGB["rule"], width=1)
-    draw.text((10, 32), "// 01  EXTERIOR CAM", fill=HUD_RGB["ink2"], font=font_small)
-    draw.text((pw + gap + 10, 32), "// 02  WRIST CAM", fill=HUD_RGB["ink2"], font=font_small)
-
-    # Live 3px progress trace rail at bottom edge of command bar
-    rail_y0, rail_y1 = hud_h - 3, hud_h - 1
-    draw.rectangle([0, rail_y0, canvas_w - 1, rail_y1], fill=HUD_RGB["chip"])
+    # Integrated 2px progress rail along bottom edge of header
+    draw.rectangle([0, hud_h - 3, canvas_w - 1, hud_h - 1], fill=HUD_RGB["chip"])
     fill_w = int(round(canvas_w * ratio))
     if fill_w > 0:
-        draw.rectangle([0, rail_y0, fill_w - 1, rail_y1], fill=HUD_RGB["signal"])
+        is_ok = "SUCCESS" in status_upper
+        draw.rectangle([0, hud_h - 3, fill_w - 1, hud_h - 1], fill=HUD_RGB["signal"] if is_ok else HUD_RGB["ink"])
+        if is_ok:
+            draw.line([(0, hud_h - 4), (fill_w - 1, hud_h - 4)], fill=HUD_RGB["ink"], width=1)
 
-    # Clean vertical divider hairline between cameras
-    draw.rectangle([pw, hud_h, pw + gap - 1, canvas_h - 1], fill=HUD_RGB["bar_bg"])
+    # Camera hairlines + compact in-frame corner tags
+    for x0, lbl in ((left_x, "01 EXT"), (left_x + pw + gap, "02 WRIST")):
+        draw.rectangle([x0 - 1, cam_y - 1, x0 + pw, cam_y + ph], outline=HUD_RGB["rule"])
+        _draw_cam_corner_tag(draw, x0 + 6, cam_y + 6, lbl, font_tag)
 
     return np.asarray(canvas, dtype=np.uint8)
 
@@ -276,7 +241,6 @@ def write_mp4_video(frames: Sequence[np.ndarray], output_path: Path, fps: int = 
     if not frames:
         raise ValueError("Cannot write MP4 video from empty frame list.")
 
-    # 1) Try imageio (when imageio-ffmpeg or pyav is installed)
     try:
         import imageio.v2 as imageio
 
@@ -287,35 +251,15 @@ def write_mp4_video(frames: Sequence[np.ndarray], output_path: Path, fps: int = 
     except Exception:
         pass
 
-    # 2) Fallback: pipe raw RGB24 frames directly to system ffmpeg
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin:
         first = np.asarray(frames[0], dtype=np.uint8)
         h, w = int(first.shape[0]), int(first.shape[1])
         cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-vcodec",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            f"{w}x{h}",
-            "-r",
-            str(int(fps)),
-            "-i",
-            "-",
-            "-an",
-            "-vcodec",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
+            ffmpeg_bin, "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{w}x{h}", "-r", str(int(fps)), "-i", "-",
+            "-an", "-vcodec", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             str(output_path),
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -333,7 +277,6 @@ def write_mp4_video(frames: Sequence[np.ndarray], output_path: Path, fps: int = 
             proc.kill()
             raise
 
-    # 3) Last fallback: OpenCV VideoWriter
     try:
         import cv2  # type: ignore
 
@@ -364,52 +307,114 @@ def make_title_card(
     subtitle: str,
     accent_rgb: Tuple[int, int, int] = (255, 250, 0),
     success: Optional[bool] = None,
+    *,
+    kpis: Optional[Sequence[Tuple[str, str]]] = None,
+    budget_ratio: Optional[float] = None,
+    start_rgb: Optional[np.ndarray] = None,
+    final_rgb: Optional[np.ndarray] = None,
+    start_tag: str = "START  T=000",
+    final_tag: str = "FINAL",
 ) -> np.ndarray:
-    """Create an Endfield-UI industrial transition card for concatenated overview videos."""
+    """Create a full-canvas light-paper split transition card (Left KPI ledger + Right start/final thumbs)."""
     img = Image.new("RGB", (width, height), HUD_RGB["canvas_bg"])
     draw = ImageDraw.Draw(img)
+    pad = 12
+    draw.rectangle([pad, pad, width - pad - 1, height - pad - 1], fill=HUD_RGB["panel_bg"], outline=HUD_RGB["rule"])
 
-    # Top 3px tri-color strip
-    _draw_tri_bar(draw, width, height=3)
+    tab_col = HUD_RGB["signal"] if success else HUD_RGB["ink"]
+    draw.rectangle([pad, pad, pad + 64, pad + 4], fill=tab_col)
+    if success:
+        draw.line([(pad, pad + 4), (pad + 64, pad + 4)], fill=HUD_RGB["ink"], width=1)
 
-    # Subtle 45-degree diagonal hatch band along bottom edge
-    hatch_h = max(24, height // 8)
-    _draw_diagonal_hatch(draw, 0, height - hatch_h, width - 1, height - 1, HUD_RGB["hatch"], spacing=9)
-    draw.line([(0, height - hatch_h), (width - 1, height - hatch_h)], fill=HUD_RGB["rule"], width=1)
+    has_thumbs = start_rgb is not None or final_rgb is not None
+    split_x = int(width * 0.54) if has_thumbs else (width - pad - 14)
+    if has_thumbs:
+        draw.line([(split_x, pad + 10), (split_x, height - pad - 10)], fill=HUD_RGB["rule"], width=1)
 
-    # Top-left thick ink/signal tab inside panel frame
-    pad = 24
-    panel_top = 34
-    panel_bot = height - hatch_h - 18
-    draw.rectangle([pad, panel_top, width - pad, panel_bot], fill=HUD_RGB["panel_bg"], outline=HUD_RGB["rule"])
-    tab_color = HUD_RGB["signal"] if success else HUD_RGB["ink"]
-    draw.rectangle([pad, panel_top, pad + max(48, (width - 2 * pad) // 7), panel_top + 4], fill=tab_color)
+    lx = pad + 14
+    lw = split_x - lx - 12
 
-    font_eye = _load_font(10, bold=False)
-    font_big = _load_font(18, bold=True)
-    font_sub = _load_mono_font(11, bold=False)
-    font_tag = _load_font(11, bold=True)
+    # Parse clean seed/episode heading when passed "Episode 0 | StackCube-v1 | seed=2001"
+    m_ep = re.search(r"Episode\s+(\d+)", str(title), re.IGNORECASE)
+    m_seed = re.search(r"seed[=\s]+(\d+)", str(title), re.IGNORECASE)
+    eyebrow = f"// EPISODE {int(m_ep.group(1)):02d}  |  CLOSED-LOOP EVAL" if m_ep else "// CLOSED-LOOP EVALUATION"
+    big_head = f"SEED {int(m_seed.group(1)):04d}" if m_seed else str(title).upper()[:24]
+    sub_head = str(title).split("|")[1].strip().upper() if "|" in str(title) else str(subtitle).upper()[:34]
 
-    draw.text((pad + 18, panel_top + 18), "// CLOSED-LOOP EVALUATION RECORD", fill=HUD_RGB["ink2"], font=font_eye)
-    draw.text((pad + 18, panel_top + 40), str(title).upper(), fill=HUD_RGB["ink"], font=font_big)
-    draw.line([(pad + 18, panel_top + 74), (width - pad - 18, panel_top + 74)], fill=HUD_RGB["rule"], width=1)
-    draw.text((pad + 18, panel_top + 86), str(subtitle).upper(), fill=HUD_RGB["ink2"], font=font_sub)
-
-    # Outcome stamp (acid yellow fill for SUCCESS, dashed outline for FAIL — no red/green!)
+    draw.text((lx, pad + 14), eyebrow, fill=HUD_RGB["ink2"], font=_load_mono_font(9, True))
+    draw.text((lx, pad + 30), big_head, fill=HUD_RGB["ink"], font=_load_font(22 if has_thumbs else 18, bold=True))
+    draw.text((lx, pad + 60), sub_head, fill=HUD_RGB["ink2"], font=_load_font(10, bold=False))
     if success is not None:
-        tag = "SUCCESS" if success else "FAIL"
-        tw = 78 if success else 58
-        tx1 = width - pad - 18
-        tx0 = tx1 - tw
-        ty0, ty1 = panel_top + 16, panel_top + 36
-        if success:
-            draw.rectangle([tx0, ty0, tx1, ty1], fill=HUD_RGB["signal"])
-            draw.text((tx0 + 11, ty0 + 4), tag, fill=HUD_RGB["on_signal"], font=font_tag)
-        else:
-            _draw_dashed_rect(draw, tx0, ty0, tx1, ty1, HUD_RGB["ink2"])
-            draw.text((tx0 + 13, ty0 + 4), tag, fill=HUD_RGB["ink2"], font=font_tag)
+        _draw_status_badge(draw, split_x - 12, pad + 32, pad + 52, "SUCCESS" if success else "FAIL", _load_font(10, bold=True))
+
+    draw.line([(lx, pad + 80), (split_x - 12, pad + 80)], fill=HUD_RGB["ink"], width=1)
+
+    kpi_items = list(kpis or [])
+    if kpi_items:
+        col_w = max(80, lw // 2)
+        for ki, (kl, kv) in enumerate(kpi_items[:4]):
+            col, row = ki % 2, ki // 2
+            kx = lx + col * col_w
+            ky = pad + 92 + row * 50
+            draw.text((kx, ky), str(kl).upper(), fill=HUD_RGB["ink2"], font=_load_font(9, bold=False))
+            draw.text((kx, ky + 15), str(kv), fill=HUD_RGB["ink"], font=_load_mono_font(11, bold=True))
+            if row == 0 and len(kpi_items) > 2:
+                draw.line([(kx, ky + 39), (kx + col_w - 8, ky + 39)], fill=HUD_RGB["chip"], width=1)
+    else:
+        draw.text((lx, pad + 96), str(subtitle).upper(), fill=HUD_RGB["ink2"], font=_load_mono_font(10, bold=False))
+
+    if budget_ratio is not None:
+        ratio = min(1.0, max(0.0, float(budget_ratio)))
+        by = height - pad - 46
+        draw.text((lx, by), "STEP BUDGET USED", fill=HUD_RGB["ink2"], font=_load_font(9, bold=False))
+        pct_s = f"{ratio * 100:5.1f}%"
+        draw.text(
+            (split_x - 12 - _text_width(draw, pct_s, _load_mono_font(10, True)), by),
+            pct_s,
+            fill=HUD_RGB["ink"],
+            font=_load_mono_font(10, True),
+        )
+        ry = by + 16
+        draw.rectangle([lx, ry, split_x - 12, ry + 8], fill=HUD_RGB["chip"], outline=HUD_RGB["rule"])
+        fw = int(round((split_x - 12 - lx) * ratio))
+        if fw > 0:
+            draw.rectangle([lx, ry, lx + fw, ry + 8], fill=HUD_RGB["signal"] if success else HUD_RGB["ink"])
+            if success:
+                draw.rectangle([lx, ry, lx + fw, ry + 8], outline=HUD_RGB["ink"])
+
+    if has_thumbs:
+        rx = split_x + 12
+        rw = width - pad - 12 - rx
+        avail_h = height - pad * 2 - 20
+        thumbs = [(arr, lbl) for arr, lbl in ((start_rgb, start_tag), (final_rgb, final_tag)) if arr is not None]
+        thumb_h = (avail_h - 10 * (len(thumbs) - 1)) // max(1, len(thumbs))
+        f_tag = _load_mono_font(9, True)
+        for ti, (arr, lbl) in enumerate(thumbs):
+            ty = pad + 10 + ti * (thumb_h + 10)
+            pil = Image.fromarray(_ensure_uint8_rgb(arr, (arr.shape[0], arr.shape[1])))
+            scale = max(rw / pil.width, thumb_h / pil.height)
+            nw, nh = int(round(pil.width * scale)), int(round(pil.height * scale))
+            pil = pil.resize((nw, nh), Image.BILINEAR)
+            c_left = (nw - rw) // 2
+            c_top = (nh - thumb_h) // 2
+            pil = pil.crop((c_left, c_top, c_left + rw, c_top + thumb_h))
+            img.paste(pil, (rx, ty))
+            draw.rectangle([rx, ty, rx + rw - 1, ty + thumb_h - 1], outline=HUD_RGB["rule"])
+            _draw_cam_corner_tag(draw, rx + 6, ty + 6, lbl, f_tag)
 
     return np.asarray(img, dtype=np.uint8)
+
+
+def _crop_exterior_from_hud(frame: np.ndarray) -> np.ndarray:
+    """Extract the left exterior camera viewport from a composed dual-cam HUD frame."""
+    h, w = frame.shape[:2]
+    y0 = min(38, h // 6)
+    y1 = min(h - 6, y0 + 256)
+    x0 = 6
+    x1 = min(w // 2 - 2, x0 + 256)
+    if y1 - y0 >= 64 and x1 - x0 >= 64:
+        return frame[y0:y1, x0:x1]
+    return frame
 
 
 def stitch_overview_video(
@@ -417,8 +422,9 @@ def stitch_overview_video(
     output_path: Path,
     fps: int = 20,
     card_frames: int = 12,
+    max_steps: int = 260,
 ) -> Optional[Path]:
-    """Concatenate per-episode HUD videos with brief Endfield transition title cards."""
+    """Concatenate per-episode HUD videos with full-canvas split light transition cards."""
     if not episode_frames:
         return None
     all_frames: List[np.ndarray] = []
@@ -426,14 +432,27 @@ def stitch_overview_video(
         if not frames:
             continue
         h, w = frames[0].shape[:2]
-        sec = len(frames) / max(1.0, float(fps))
+        n_fr = len(frames)
+        sec = n_fr / max(1.0, float(fps))
+        start_ext = _crop_exterior_from_hud(frames[0])
+        final_ext = _crop_exterior_from_hud(frames[-1])
         card = make_title_card(
             width=w,
             height=h,
             title=label,
-            subtitle=f"OUTCOME: {'SUCCESS' if succ else 'FAIL'}  |  FRAMES: {len(frames)}  |  {sec:.2f} S",
-            accent_rgb=HUD_RGB["signal"] if succ else HUD_RGB["ink2"],
+            subtitle=f"OUTCOME: {'SUCCESS' if succ else 'FAIL'}  |  FRAMES: {n_fr:03d}  |  {sec:5.2f} S",
             success=bool(succ),
+            kpis=[
+                ("FRAMES", f"{n_fr:03d} / {max_steps:03d}"),
+                ("DURATION", f"{sec:5.2f} s"),
+                ("OUTCOME", "SUCCESS" if succ else "FAIL"),
+                ("FPS", f"{int(fps)} Hz"),
+            ],
+            budget_ratio=min(1.0, n_fr / max(1.0, float(max_steps))),
+            start_rgb=start_ext,
+            final_rgb=final_ext,
+            start_tag="START  T=000",
+            final_tag=f"FINAL  T={n_fr:03d}",
         )
         all_frames.extend([card] * max(1, int(card_frames)))
         all_frames.extend(frames)

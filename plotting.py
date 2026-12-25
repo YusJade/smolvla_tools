@@ -129,18 +129,18 @@ def render_loss_curve(
         theme=theme,
     )
 
-    # Panel 1: Flow-Matching Loss
+    # Panel 1: Flow-Matching Loss (step-based post-warmup zoom works on both full & downsampled logs)
     ax_loss = axes[0]
-    # Focus y-axis on post-warmup convergence band when early spike dominates
     clipped_note = ""
     y_hi = None
-    if len(losses) >= 250:
-        skip = min(max(100, len(losses) // 20), len(losses) - 50)
-        p99_tail = float(np.percentile(losses[skip:], 99.0))
-        y_candidate = max(0.055, p99_tail * 1.25, float(np.max(ma_losses[skip:])) * 1.35)
-        if float(np.max(losses)) > y_candidate * 1.8:
-            y_hi = y_candidate
-            clipped_note = f"INIT {float(np.max(losses)):.2f}  |  "
+    if len(losses) >= 20 and int(steps[-1]) >= 1000:
+        post_mask = steps >= 500
+        if np.any(post_mask):
+            p99_tail = float(np.percentile(losses[post_mask], 99.0))
+            y_candidate = max(0.055, p99_tail * 1.25, float(np.max(ma_losses[post_mask])) * 1.25)
+            if float(np.max(losses)) > y_candidate * 1.5:
+                y_hi = y_candidate
+                clipped_note = f"INIT {float(np.max(losses)):.2f}  |  "
 
     style_panel_axis(
         ax_loss,
