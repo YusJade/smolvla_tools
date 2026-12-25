@@ -1025,6 +1025,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "qpos", "ee_rot6d"],
         help="State representation (auto: ee_rot6d for pd_ee_delta_pose, qpos for pd_joint_pos)",
     )
+    p.add_argument(
+        "--bimodal-mode",
+        default="none",
+        choices=["none", "arc_yaw", "arc_only", "yaw_only"],
+        help="Optional controlled bimodal trajectory generator for inline collection",
+    )
+    p.add_argument(
+        "--bimodal-arc-offset",
+        type=float,
+        default=0.06,
+        help="Perpendicular XY detour offset in meters for bimodal arc modes",
+    )
 
     # Model & optimizer
     p.add_argument("--pretrained", default="lerobot/smolvla_base", help="Pretrained SmolVLA HF repo or local path")
@@ -1144,6 +1156,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 include_value_state=not args.no_value_state,
                 control_mode=inline_ctrl,
                 state_representation=inline_rep,
+                bimodal_mode=args.bimodal_mode,
             )
             inline_ds_root = (Path(args.datasets_root) / ds_name).resolve()
             cached_lerobot = inline_ds_root / "lerobot_smolvla"
@@ -1172,6 +1185,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         perturbed_per_seed=args.perturbed_per_seed,
                         control_mode=inline_ctrl,
                         state_representation=inline_rep,
+                        bimodal_mode=args.bimodal_mode,
                     )
                 )
                 if superset_hit is not None:
@@ -1225,6 +1239,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         num_workers=args.collect_workers,
                         control_mode=inline_ctrl,
                         state_representation=inline_rep,
+                        bimodal_mode=args.bimodal_mode,
+                        bimodal_arc_offset=args.bimodal_arc_offset,
                         traj_root=args.traj_root,
                     )
                     dataset_dir = Path(collection_manifest["lerobot_dir"]).resolve()

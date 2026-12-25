@@ -1,0 +1,71 @@
+# SmolVLA SFT on StackCube-v1 — Experiment A2: Bimodal Position (+/-6cm Left/Right Arc) + Orthogonal 90-deg Yaw
+# Apples-to-apples 20,000-step benchmark against `sft_stackcube_960_ee_delta.yaml` to test whether
+# Flow Matching in `pd_ee_delta_pose` suffers mode averaging or genuinely splits multimodal distributions.
+task: StackCube-v1
+sim_backend: auto
+fps: 20
+
+collect:
+  split: train
+  seed_range: "3001:4000"
+  mode: clean
+  control_mode: pd_ee_delta_pose
+  state_representation: ee_rot6d
+  bimodal_mode: arc_yaw
+  bimodal_arc_offset: 0.06
+  trajs_per_seed: 2
+  num_workers: 12
+  no_value_state: false
+
+train:
+  split: train
+  seed_range: "3001:4000"
+  collect_mode: clean
+  control_mode: pd_ee_delta_pose
+  state_representation: ee_rot6d
+  bimodal_mode: arc_yaw
+  bimodal_arc_offset: 0.06
+  collect_workers: 12
+  trajs_per_seed: 2
+  no_value_state: false
+  pretrained: lerobot/smolvla_base
+  unfreeze_vlm: true
+  steps: 20000
+  batch_size: 32
+  grad_accum: 2
+  lr: 1.0e-4
+  vlm_lr: 1.0e-5
+  weight_decay: 1.0e-2
+  warmup_steps: 500
+  ema_decay: 0.99
+  chunk_size: 16
+  action_horizon_exec: 4
+  num_workers: 4
+  save_interval: 2000
+  log_interval: 100
+  plot_interval: 200
+  smooth_window: 100
+  best_metric: ood
+
+  id_eval:
+    enabled: true
+    interval: 2000
+    seed_range: "3001:3010"
+    save_video: true
+    inject_perturbation: false
+
+  ood_eval:
+    enabled: true
+    interval: 2000
+    seed_range: "2001:2020"
+    save_video: true
+    inject_perturbation: false
+
+eval:
+  split: eval
+  seed_range: "2001:2050"
+  policy_backend: smolvla
+  control_mode: pd_ee_delta_pose
+  action_horizon_exec: 4
+  value_token: 1.0
+  panel_size: 256

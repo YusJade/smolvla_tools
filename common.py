@@ -190,6 +190,7 @@ def build_dataset_dir_name(
     include_value_state: bool = True,
     control_mode: str = "pd_joint_pos",
     state_representation: str = "auto",
+    bimodal_mode: str = "none",
 ) -> str:
     """Build deterministic semantic dataset directory name under `datasets/`.
 
@@ -221,6 +222,9 @@ def build_dataset_dir_name(
     rep = resolve_state_representation(ctrl, state_representation)
     if ctrl == "pd_ee_delta_pose":
         parts.append("ee_delta")
+    bm = str(bimodal_mode or "none").strip().lower()
+    if bm and bm != "none":
+        parts.append(f"bimodal_{sanitize_tag(bm)}")
     base_dim = 10 if rep == "ee_rot6d" else 8
     parts.append(f"{base_dim + (1 if include_value_state else 0)}d")
     return "_".join(parts)
@@ -368,6 +372,7 @@ def find_superset_dataset(
     perturbed_per_seed: int = 1,
     control_mode: str = "pd_joint_pos",
     state_representation: str = "auto",
+    bimodal_mode: str = "none",
 ) -> Optional[Dict[str, Any]]:
     """Find an existing compatible dataset under `datasets_root` whose seeds are a superset of `target_seeds`.
 
@@ -422,6 +427,10 @@ def find_superset_dataset(
             continue
         cand_rep = str(info.get("state_representation") or manifest.get("state_representation") or ("ee_rot6d" if st_shape and int(st_shape[0]) in (10, 11) else "qpos"))
         if cand_rep != want_rep:
+            continue
+        want_bm = str(bimodal_mode or "none").strip().lower()
+        cand_bm = str(manifest.get("bimodal_mode") or "none").strip().lower()
+        if cand_bm != want_bm:
             continue
 
         # Check task_id & mode from manifest when available

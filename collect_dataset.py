@@ -113,6 +113,156 @@ class CleanJitterInterceptor:
         return modified, None
 
 
+class BimodalArcYawInterceptor:
+    """Deterministic bimodal StageInterceptor for testing Flow-Matching mode averaging vs mode splitting.
+
+    Creates two clean, physically valid, visually indistinguishable modes from the exact same initial frame:
+      - `branch = +1` (Mode L): Left perpendicular XY detour (`+arc_offset_m`) + canonical grasp yaw `yaw_0`
+      - `branch = -1` (Mode R): Right perpendicular XY detour (`-arc_offset_m`) + orthogonal 90-deg cube face yaw
+        (`yaw_0 - 90 deg` if `yaw_0 >= 0` else `yaw_0 + 90 deg`, staying safely within `[-90, +90] deg`).
+
+    Why this is an airtight mode-averaging probe:
+      - Average of Mode L and Mode R in XY is `0 cm` (dead-center straight line, far from both ±6 cm arcs).
+      - Average of Mode L and Mode R in yaw is `yaw_0 ± 45 deg` (diagonal across cube corners -> grasp failure!).
+    """
+
+    def __init__(
+        self,
+        branch: int,
+        mode: str = "arc_yaw",
+        arc_offset_m: float = 0.06,
+        xy_limit: float = 0.25,
+    ) -> None:
+        self.branch = 1 if int(branch) >= 0 else -1
+        self.mode = str(mode).strip().lower()
+        if self.mode not in ("arc_yaw", "arc_only", "yaw_only"):
+            raise ValueError(f"Unsupported bimodal mode: {mode}")
+        self.use_arc = self.mode in ("arc_yaw", "arc_only")
+        self.use_yaw = self.mode in ("arc_yaw", "yaw_only")
+        self.arc_offset_m = float(arc_offset_m)
+        self.xy_limit = float(xy_limit)
+        self.grasp_yaw_delta_rad: float = 0.0
+        self.sampled_params: Dict[str, Any] = {
+            "mode": self.mode,
+            "branch": "left" if self.branch > 0 else "right",
+            "branch_sign": self.branch,
+            "arc_offset_m": self.arc_offset_m if self.use_arc else 0.0,
+            "yaw_delta_deg": 0.0,
+        }
+
+    @staticmethod
+    def _rotate_pose_world_z(pose7: np.ndarray, delta_yaw: float) -> np.ndarray:
+        from traj.core.types import pose7_compose
+
+        if abs(delta_yaw) < 1e-9:
+            return np.asarray(pose7, dtype=np.float64).copy()
+        p = np.asarray(pose7, dtype=np.float64).copy()
+        rot_z = np.array(
+            [0.0, 0.0, 0.0, np.cos(0.5 * delta_yaw), 0.0, 0.0, np.sin(0.5 * delta_yaw)],
+            dtype=np.float64,
+        )
+        orig_q = np.array([0.0, 0.0, 0.0, *p[3:7]], dtype=np.float64)
+        p[3:7] = pose7_compose(rot_z, orig_q)[3:7]
+        return p
+
+    def _compute_detour_xy(self, start_xy: np.ndarray, end_xy: np.ndarray) -> np.ndarray:
+        v = np.asarray(end_xy, dtype=np.float64) - np.asarray(start_xy, dtype=np.float64)
+        norm = float(np.linalg.norm(v))
+        if norm > 1e-3:
+            u_perp = np.array([-v[1], v[0]], dtype=np.float64) / norm
+        else:
+            u_perp = np.array([0.0, 1.0], dtype=np.float64)
+        mid = 0.5 * (np.asarray(start_xy, dtype=np.float64) + np.asarray(end_xy, dtype=np.float64))
+        detour = mid + float(self.branch) * self.arc_offset_m * u_perp
+        return np.clip(detour, -self.xy_limit, self.xy_limit)
+
+    def __call__(
+        self,
+        stage_name: str,
+        commands: List[Any],
+        env: Any,
+        recorder: Any,
+    ) -> Tuple[List[Any], Optional[Any]]:
+        from traj.core.types import PrimitiveCommand
+
+        st = env.get_privileged_state()
+        tcp_pose = np.asarray(st["tcp_pose"], dtype=np.float64)
+
+        if stage_name == "grasp":
+            # Determine orthogonal quarter-turn yaw offset for Mode R (keeps wrist inside [-90, +90] deg)
+            if self.use_yaw and self.branch < 0:
+                cube_a = np.asarray(st["cubeA_pose"], dtype=np.float64)
+                qw, qx, qy, qz = [float(x) for x in cube_a[3:7]]
+                raw_yaw = float(np.arctan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)))
+                period = 0.5 * np.pi
+                yaw_0 = float(((raw_yaw + 0.5 * period) % period) - 0.5 * period)
+                self.grasp_yaw_delta_rad = -0.5 * np.pi if yaw_0 >= 0.0 else 0.5 * np.pi
+            else:
+                self.grasp_yaw_delta_rad = 0.0
+            self.sampled_params["yaw_delta_deg"] = round(float(np.rad2deg(self.grasp_yaw_delta_rad)), 2)
+
+            modified: List[Any] = []
+            for cmd in commands:
+                c = copy.deepcopy(cmd)
+                substage = str(c.metadata.get("substage", "")) if isinstance(c.metadata, dict) else ""
+                if c.primitive_type == "move_pose" and c.target_pose is not None:
+                    c.target_pose = self._rotate_pose_world_z(c.target_pose, self.grasp_yaw_delta_rad)
+                    if self.use_arc and substage == "pre_grasp":
+                        detour_pose = c.target_pose.copy()
+                        detour_pose[:2] = self._compute_detour_xy(tcp_pose[:2], c.target_pose[:2])
+                        detour_pose[2] = max(float(c.target_pose[2]) + 0.03, 0.14)
+                        modified.append(
+                            PrimitiveCommand(
+                                stage_name="grasp",
+                                primitive_type="move_pose",
+                                target_pose=detour_pose,
+                                gripper_state=c.gripper_state,
+                                use_screw=False,
+                                phase=c.phase,
+                                target_object=c.target_object,
+                                metadata={
+                                    "substage": "bimodal_detour_grasp",
+                                    "branch": self.branch,
+                                    "arc_offset_m": self.arc_offset_m,
+                                },
+                            )
+                        )
+                modified.append(c)
+            return modified, None
+
+        if stage_name == "place":
+            modified = []
+            detour_inserted = False
+            for cmd in commands:
+                c = copy.deepcopy(cmd)
+                if c.primitive_type == "move_pose" and c.target_pose is not None:
+                    c.target_pose = self._rotate_pose_world_z(c.target_pose, self.grasp_yaw_delta_rad)
+                    if self.use_arc and (not detour_inserted) and c.use_screw is False:
+                        detour_pose = c.target_pose.copy()
+                        detour_pose[:2] = self._compute_detour_xy(tcp_pose[:2], c.target_pose[:2])
+                        detour_pose[2] = max(float(c.target_pose[2]), float(tcp_pose[2]))
+                        modified.append(
+                            PrimitiveCommand(
+                                stage_name="place",
+                                primitive_type="move_pose",
+                                target_pose=detour_pose,
+                                gripper_state=c.gripper_state,
+                                use_screw=False,
+                                phase=c.phase,
+                                metadata={
+                                    "substage": "bimodal_detour_place",
+                                    "branch": self.branch,
+                                    "arc_offset_m": self.arc_offset_m,
+                                },
+                            )
+                        )
+                        detour_inserted = True
+                modified.append(c)
+            return modified, None
+
+        return commands, None
+
+
 def _run_collection_worker(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Isolated worker process (spawn-safe) executing an assigned shard of clean/perturbed tasks."""
     ensure_traj_on_path(cfg.get("traj_root"))
@@ -146,6 +296,9 @@ def _run_collection_worker(cfg: Dict[str, Any]) -> Dict[str, Any]:
     clean_jitter_height = float(cfg["clean_jitter_height"])
     error_types = str(cfg["error_types"])
     control_mode = str(cfg.get("control_mode", "pd_joint_pos"))
+    bimodal_mode = str(cfg.get("bimodal_mode", "none") or "none").strip().lower()
+    bimodal_arc_offset = float(cfg.get("bimodal_arc_offset", 0.06))
+    trajs_per_seed_total = int(cfg.get("trajs_per_seed", 1))
 
     task_cfg = load_task_config(task_id)
     task_cfg.setdefault("robot", {})["control_mode"] = control_mode
@@ -176,14 +329,24 @@ def _run_collection_worker(cfg: Dict[str, Any]) -> Dict[str, Any]:
                         save_video=save_video,
                         video_fps=fps,
                     )
-                    apply_jitter = use_clean_jitter and (traj_idx > 0 or force_clean_jitter)
+                    apply_jitter = (bimodal_mode == "none") and use_clean_jitter and (traj_idx > 0 or force_clean_jitter)
                     interceptor = None
                     extra_meta: Dict[str, Any] = {
                         "variant_idx": traj_idx,
                         "clean_jitter": apply_jitter,
+                        "bimodal_mode": bimodal_mode,
                         "worker_id": worker_id,
                     }
-                    if apply_jitter:
+                    if bimodal_mode != "none":
+                        branch = (1 if (traj_idx % 2 == 0) else -1) if trajs_per_seed_total >= 2 else (1 if (seed % 2 == 0) else -1)
+                        interceptor = BimodalArcYawInterceptor(
+                            branch=branch,
+                            mode=bimodal_mode,
+                            arc_offset_m=bimodal_arc_offset,
+                        )
+                        extra_meta["bimodal_branch"] = "left" if branch > 0 else "right"
+                        extra_meta["bimodal_params"] = interceptor.sampled_params
+                    elif apply_jitter:
                         sub_seed = int(seed) * 1009 + traj_idx * 97 + retry * 13 + 7
                         interceptor = CleanJitterInterceptor(
                             rng_seed=sub_seed,
@@ -195,6 +358,8 @@ def _run_collection_worker(cfg: Dict[str, Any]) -> Dict[str, Any]:
                         extra_meta["jitter_params"] = interceptor.sampled_params
 
                     succ, _ = planner.run_expert_episode(recorder=recorder, interceptor=interceptor)
+                    if bimodal_mode != "none" and interceptor is not None:
+                        extra_meta["bimodal_params"] = dict(interceptor.sampled_params)
                     if succ and recorder.num_frames > 0:
                         outcome = recorder.finalize(
                             output_dir=clean_dir,
@@ -340,6 +505,8 @@ def collect_smolvla_dataset(
     num_workers: int = 1,
     control_mode: str = "pd_joint_pos",
     state_representation: str = "auto",
+    bimodal_mode: str = "none",
+    bimodal_arc_offset: float = 0.06,
     traj_root: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Collect clean and/or perturbed expert trajectories (single or multi-process) and optionally export LeRobot."""
@@ -421,6 +588,9 @@ def collect_smolvla_dataset(
                 "clean_jitter_height": float(clean_jitter_height),
                 "error_types": error_types,
                 "control_mode": control_mode_key,
+                "bimodal_mode": str(bimodal_mode or "none").strip().lower(),
+                "bimodal_arc_offset": float(bimodal_arc_offset),
+                "trajs_per_seed": int(trajs_per_seed),
             }
         )
 
@@ -532,6 +702,8 @@ def collect_smolvla_dataset(
         "mode": mode_key,
         "control_mode": control_mode_key,
         "state_representation": state_rep_key,
+        "bimodal_mode": str(bimodal_mode or "none").strip().lower(),
+        "bimodal_arc_offset": float(bimodal_arc_offset),
         "seeds": validated_seeds,
         "trajs_per_seed": int(trajs_per_seed),
         "perturbed_per_seed": int(perturbed_per_seed),
@@ -561,6 +733,8 @@ def collect_smolvla_dataset(
         "mode": mode_key,
         "control_mode": control_mode_key,
         "state_representation": state_rep_key,
+        "bimodal_mode": str(bimodal_mode or "none").strip().lower(),
+        "bimodal_arc_offset": float(bimodal_arc_offset),
         "trajs_per_seed": int(trajs_per_seed),
         "perturbed_per_seed": int(perturbed_per_seed),
         "num_workers": effective_workers,
@@ -636,6 +810,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "qpos", "ee_rot6d"],
         help="Exported observation.state representation (auto: ee_rot6d for pd_ee_delta_pose, qpos for pd_joint_pos)",
     )
+    p.add_argument(
+        "--bimodal-mode",
+        default="none",
+        choices=["none", "arc_yaw", "arc_only", "yaw_only"],
+        help="Optional controlled bimodal trajectory generator (left/right XY arc and/or orthogonal 90-deg cube yaw)",
+    )
+    p.add_argument(
+        "--bimodal-arc-offset",
+        type=float,
+        default=0.06,
+        help="Perpendicular XY detour offset in meters for bimodal arc modes (default: 0.06)",
+    )
     p.add_argument("--output-dir", required=True, help="Output directory for HDF5 and exported LeRobot dataset")
     p.add_argument("--save-video", action="store_true", help="Also save raw HDF5-paired MP4 during collection")
     p.add_argument("--no-export-lerobot", action="store_true", help="Only collect HDF5; skip LeRobot export")
@@ -676,6 +862,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         num_workers=args.num_workers,
         control_mode=args.control_mode,
         state_representation=args.state_representation,
+        bimodal_mode=args.bimodal_mode,
+        bimodal_arc_offset=args.bimodal_arc_offset,
         traj_root=args.traj_root,
     )
     print(json.dumps(manifest["attempt_summary"], indent=2))
