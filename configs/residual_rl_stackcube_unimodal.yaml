@@ -1,0 +1,40 @@
+# Chunk-Level 双目视觉残差 RL（Asymmetric PPO）— 单模态 SmolVLA SFT 基座
+task: StackCube-v1
+
+residual_rl:
+  # 冻结的单模态 SmolVLA best checkpoint (969 eps unimodal, 50-seed OOD 4.0%, 20-seed OOD 10.0%)
+  base_checkpoint: /root/smolvla_tools/runs/20261224_225044_StackCube-v1_sft_960_unimodal/checkpoints/step_020000
+
+  # 1) 残差动作块设计（紧扣单模态轨迹，专攻最后 1.5–2 cm 抓取精度）
+  action_horizon_exec: 4       # 与单模态 SFT H=4 完全一致
+  arm_scale: 0.10              # 7 关节残差上限 0.10 rad（约 5.7°/关节），覆盖 4–6 cm 末端精调且不打乱单峰轨迹
+  grip_scale: 0.80             # 允许 RL 精细调整夹爪闭合/张开时机
+  wrist_img_size: 64           # 双目轻量 CNN 分辨率（ext_rgb + wrist_rgb）
+  hidden_dim: 256
+  init_std: 0.20               # 初期探索标准差略收紧，保护基座已有抓取/堆叠轨迹
+  no_value_state: false
+  value_token: 1.0
+
+  # 2) ManiSkill3 GPU 向量化并行与 PPO 超参
+  sim_backend: gpu             # GPU 向量化并行
+  num_envs: 16                 # RTX 3090 24GB 下 16 路并行（显存约 11–14 GB）
+  total_env_steps: 300000      # 30 万环境步（~73 轮 PPO 更新，约 2–2.5 小时）
+  rollout_chunks: 64           # 每轮采样 64 * 16 * 4 = 4,096 环境步（1,024 宏步）
+  ppo_epochs: 4
+  minibatch_size: 128          # 每 epoch 8 个 minibatch
+  actor_lr: 2.0e-4             # 稳健更新 Actor，避免早期 Critic 未稳时带偏基座
+  critic_lr: 5.0e-4            # 36D 特权 Critic + RunningMeanStd 优先收敛
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_coef: 0.15
+  ent_coef: 0.005
+  vf_coef: 0.5
+  l2_coef: 0.01                # 轻量残差 L2 正则，鼓励贴合单模态基座平滑轨迹
+  seed: 42
+
+  # 3) 存盘与闭环双轨测评（自动输出 Endfield UI 曲线与 HUD 视频）
+  save_interval_updates: 10
+  eval_interval_updates: 15    # 每 15 轮更新（约 6.1 万步）做一次真实闭环 ID/OOD 测评
+  id_eval_seeds: "3001-3010"
+  ood_eval_seeds: "2001-2020"
+  save_eval_video: true
