@@ -47,6 +47,55 @@ def _load_font(size: int = 14, bold: bool = False) -> AnyFont:
     return ImageFont.load_default()
 
 
+def _load_mono_font(size: int = 12, bold: bool = True) -> AnyFont:
+    """Load a crisp monospace TTF font for zero-jitter tabular step/progress HUD digits."""
+    mpl_ttf: List[str] = []
+    try:
+        import matplotlib
+
+        mpl_dir = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+        if bold:
+            mpl_ttf = [str(mpl_dir / "DejaVuSansMono-Bold.ttf"), str(mpl_dir / "DejaVuSansMono.ttf")]
+        else:
+            mpl_ttf = [str(mpl_dir / "DejaVuSansMono.ttf"), str(mpl_dir / "DejaVuSansMono-Bold.ttf")]
+    except Exception:
+        pass
+
+    sys_mono = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+            "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
+            "/usr/share/fonts/truetype/ubuntu/UbuntuMono-B.ttf",
+            "/usr/share/fonts/TTF/MesloLGLDZNerdFontMono-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+            "/usr/share/fonts/TTF/MesloLGMNerdFontMono-Regular.ttf",
+        ]
+    )
+    for candidate in sys_mono + mpl_ttf:
+        if Path(candidate).is_file():
+            try:
+                return ImageFont.truetype(candidate, size=size)
+            except Exception:
+                pass
+    return _load_font(size=size, bold=bold)
+
+
+def _text_width(draw: ImageDraw.ImageDraw, text: str, font: AnyFont) -> int:
+    try:
+        box = draw.textbbox((0, 0), text, font=font)
+        return int(box[2] - box[0])
+    except Exception:
+        return int(len(text) * 7)
+
+
 def _draw_tri_bar(draw: ImageDraw.ImageDraw, width: int, height: int = 3) -> None:
     """Draw the 3px Endfield tri-color strip along the top edge."""
     seg = width // 3
@@ -144,6 +193,8 @@ def compose_dual_cam_frame(
 
     draw = ImageDraw.Draw(canvas)
     font_main = _load_font(12, bold=True)
+    font_mono = _load_mono_font(12, bold=True)
+    font_mono_sm = _load_mono_font(10, bold=False)
     font_small = _load_font(10, bold=False)
     font_badge = _load_font(10, bold=True)
     font_seal = _load_font(12, bold=True)
@@ -156,9 +207,21 @@ def compose_dual_cam_frame(
     _draw_cut_box(draw, 8, 7, 26, 25, cut=4, fill=HUD_RGB["signal"])
     draw.text((13, 8), "S", fill=HUD_RGB["on_signal"], font=font_seal)
 
-    # Primary tabular telemetry line (using | separators, no middle dots)
-    header_left = f"{task_id.upper()} | SEED {seed} | {step:03d}/{max_steps:03d} | {str(phase).upper()}"
-    draw.text((34, 8), header_left, fill=HUD_RGB["ink"], font=font_main)
+    # Primary telemetry line: wide geometric Saira for task/phase, strict monospace for progress digits
+    ratio = min(1.0, max(0.0, float(step) / max(1.0, float(max_steps))))
+    pct_val = ratio * 100.0
+    cx = 34
+    segs = [
+        (f"{task_id.upper()} | ", font_main, HUD_RGB["ink"], 8),
+        (f"S{seed:04d}", font_mono, HUD_RGB["ink2"], 9),
+        (" | ", font_main, HUD_RGB["ink2"], 8),
+        (f"{step:03d}/{max_steps:03d}", font_mono, HUD_RGB["ink"], 9),
+        (f" ({pct_val:5.1f}%)", font_mono_sm, HUD_RGB["ink2"], 10),
+        (f" | {str(phase).upper()}", font_main, HUD_RGB["ink2"], 8),
+    ]
+    for txt, fnt, col, y_off in segs:
+        draw.text((cx, y_off), txt, fill=col, font=fnt)
+        cx += _text_width(draw, txt, fnt)
 
     # Sharp 0-radius Endfield status block on the right (NO red/green pills!)
     status_upper = str(status_text).upper()
@@ -194,7 +257,6 @@ def compose_dual_cam_frame(
     # Live 3px progress trace rail at bottom edge of command bar
     rail_y0, rail_y1 = hud_h - 3, hud_h - 1
     draw.rectangle([0, rail_y0, canvas_w - 1, rail_y1], fill=HUD_RGB["chip"])
-    ratio = min(1.0, max(0.0, float(step) / max(1.0, float(max_steps))))
     fill_w = int(round(canvas_w * ratio))
     if fill_w > 0:
         draw.rectangle([0, rail_y0, fill_w - 1, rail_y1], fill=HUD_RGB["signal"])
@@ -325,7 +387,7 @@ def make_title_card(
 
     font_eye = _load_font(10, bold=False)
     font_big = _load_font(18, bold=True)
-    font_sub = _load_font(11, bold=False)
+    font_sub = _load_mono_font(11, bold=False)
     font_tag = _load_font(11, bold=True)
 
     draw.text((pad + 18, panel_top + 18), "// CLOSED-LOOP EVALUATION RECORD", fill=HUD_RGB["ink2"], font=font_eye)
