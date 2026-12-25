@@ -29,7 +29,10 @@ residual_rl:
   clip_coef: 0.15
   ent_coef: 0.005
   vf_coef: 0.5
-  l2_coef: 0.01                # 轻量残差 L2 正则，鼓励贴合单模态基座平滑轨迹
+  l2_coef: 0.005               # 轻量残差 L2 正则（配合 reward_scale=0.1，避免压制有效残差）
+  reward_scale: 0.1            # 缩放宏步 dense reward，将 vf_loss 压至 O(10) 避免 Critic 震荡
+  critic_warmup_updates: 3     # 前 3 轮只预热 36D 特权 Critic + RMS，稳住优势估计后再更新 Actor
+  target_kl: 0.05              # PPO KL 保护阈值，防止 Actor 步子过大
   seed: 42
 
   # 3) 存盘与闭环双轨测评（自动输出 Endfield UI 曲线与 HUD 视频）

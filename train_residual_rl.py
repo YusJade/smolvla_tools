@@ -403,13 +403,11 @@ def _run_ppo_residual_rl(
         flush=True,
     )
 
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": actor.parameters(), "lr": args.actor_lr},
-            {"params": critic.parameters(), "lr": args.critic_lr},
-        ],
-        weight_decay=1e-4,
-    )
+    actor_opt = torch.optim.AdamW(actor.parameters(), lr=args.actor_lr, weight_decay=1e-4)
+    critic_opt = torch.optim.AdamW(critic.parameters(), lr=args.critic_lr, weight_decay=1e-4)
+    reward_scale = float(getattr(args, "reward_scale", 0.1))
+    critic_warmup = int(getattr(args, "critic_warmup_updates", 3))
+    target_kl = float(getattr(args, "target_kl", 0.05))
 
     sim_backend = "gpu" if (args.sim_backend == "auto" and device == "cuda") else args.sim_backend
     num_envs = int(args.num_envs) if sim_backend == "gpu" else 1
@@ -503,6 +501,7 @@ def _run_ppo_residual_rl(
             buf_rew = torch.zeros((rollout_chunks, num_envs), device=device)
             buf_done = torch.zeros((rollout_chunks, num_envs), device=device)
             delta_abs_list: List[float] = []
+            mu_abs_list: List[float] = []
 
             actor.eval()
             critic.eval()
@@ -518,6 +517,7 @@ def _run_ppo_residual_rl(
                     delta_chunk, raw_flat, logp, _ = actor.sample_and_log_prob(
                         wrist_chw, qpos8, base_chunk, ext_chw=ext_chw
                     )
+                    mu_chunk = actor.act_deterministic(wrist_chw, qpos8, base_chunk, ext_chw=ext_chw)
                     val = critic(priv36, qpos8, base_chunk)
                     ext_small = actor._prep_img(ext_chw)
                     wrist_small = actor._prep_img(wrist_chw)
@@ -531,6 +531,7 @@ def _run_ppo_residual_rl(
                 buf_logp[step_c] = logp
                 buf_val[step_c] = val
                 delta_abs_list.append(float(delta_chunk.abs().mean().item()))
+                mu_abs_list.append(float(mu_chunk.abs().mean().item()))
 
                 exec_chunk = base_chunk + delta_chunk
                 exec_chunk[:, :, 7] = exec_chunk[:, :, 7].clamp(-1.0, 1.0)
@@ -588,9 +589,9 @@ def _run_ppo_residual_rl(
                             done_idx_t = torch.as_tensor(done_indices, dtype=torch.long, device=device)
                             raw_obs, _ = env.reset(seed=s, options={"env_idx": done_idx_t})
 
-                # Small L2 residual regularization so actor stays smooth near SmolVLA base
+                # Scale dense macro-step reward so Critic targets stay well-conditioned (O(10) not O(700))
                 l2_pen = float(args.l2_coef) * (delta_chunk.pow(2).mean(dim=(1, 2)))
-                buf_rew[step_c] = chunk_rew - l2_pen
+                buf_rew[step_c] = (chunk_rew * reward_scale) - l2_pen
                 buf_done[step_c] = chunk_done
 
             # Bootstrap value for GAE
@@ -634,37 +635,58 @@ def _run_ppo_residual_rl(
             mb_size = min(int(args.minibatch_size), n_samples)
             pg_losses: List[float] = []
             vf_losses: List[float] = []
+            kl_vals: List[float] = []
+            actor_gns: List[float] = []
+            critic_gns: List[float] = []
+            do_actor_step = update_idx > critic_warmup
 
+            stop_actor_early = False
             for _ in range(int(args.ppo_epochs)):
                 perm = torch.randperm(n_samples, device=device)
                 for start in range(0, n_samples, mb_size):
                     idx = perm[start : start + mb_size]
-                    new_logp, ent = actor.evaluate_actions(
-                        b_wrist[idx], b_qpos[idx], b_base[idx], b_raw_act[idx], ext_chw=b_ext[idx]
-                    )
-                    ratio = torch.exp((new_logp - b_old_logp[idx]).clamp(-10.0, 10.0))
-                    surr1 = ratio * b_adv[idx]
-                    surr2 = torch.clamp(ratio, 1.0 - args.clip_coef, 1.0 + args.clip_coef) * b_adv[idx]
-                    pg_loss = -torch.min(surr1, surr2).mean()
-                    ent_loss = -float(args.ent_coef) * ent.mean()
 
+                    # 1) Independent Critic update (never shares grad-norm clip with Actor!)
                     new_val = critic(b_priv[idx], b_qpos[idx], b_base[idx])
                     vf_loss = 0.5 * (new_val - b_ret[idx]).pow(2).mean()
-
-                    loss = pg_loss + float(args.vf_coef) * vf_loss + ent_loss
-                    optimizer.zero_grad(set_to_none=True)
-                    loss.backward()
-                    nn.utils.clip_grad_norm_(list(actor.parameters()) + list(critic.parameters()), 0.5)
-                    optimizer.step()
-
-                    pg_losses.append(float(pg_loss.item()))
+                    critic_opt.zero_grad(set_to_none=True)
+                    (float(args.vf_coef) * vf_loss).backward()
+                    c_gn = float(nn.utils.clip_grad_norm_(critic.parameters(), 1.0).item())
+                    critic_opt.step()
                     vf_losses.append(float(vf_loss.item()))
+                    critic_gns.append(c_gn)
+
+                    # 2) Independent Actor PPO update (skipped during critic warmup or if KL spikes)
+                    if do_actor_step and not stop_actor_early:
+                        new_logp, ent = actor.evaluate_actions(
+                            b_wrist[idx], b_qpos[idx], b_base[idx], b_raw_act[idx], ext_chw=b_ext[idx]
+                        )
+                        log_ratio = (new_logp - b_old_logp[idx]).clamp(-10.0, 10.0)
+                        ratio = torch.exp(log_ratio)
+                        with torch.no_grad():
+                            approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
+                        kl_vals.append(approx_kl)
+                        if target_kl > 0.0 and approx_kl > target_kl:
+                            stop_actor_early = True
+                            continue
+                        surr1 = ratio * b_adv[idx]
+                        surr2 = torch.clamp(ratio, 1.0 - args.clip_coef, 1.0 + args.clip_coef) * b_adv[idx]
+                        pg_loss = -torch.min(surr1, surr2).mean()
+                        ent_loss = -float(args.ent_coef) * ent.mean()
+                        actor_loss = pg_loss + ent_loss
+                        actor_opt.zero_grad(set_to_none=True)
+                        actor_loss.backward()
+                        a_gn = float(nn.utils.clip_grad_norm_(actor.parameters(), 0.5).item())
+                        actor_opt.step()
+                        pg_losses.append(float(pg_loss.item()))
+                        actor_gns.append(a_gn)
 
             elapsed = max(1e-3, time.time() - t_start)
             window = 50
-            mean_rew = float(np.mean(recent_ep_rewards[-window:])) if recent_ep_rewards else float(buf_rew.mean().item())
+            mean_rew = float(np.mean(recent_ep_rewards[-window:])) if recent_ep_rewards else float(buf_rew.mean().item() / max(reward_scale, 1e-6))
             grasp_rate = float(np.mean(recent_ep_grasp[-window:])) if recent_ep_grasp else 0.0
             succ_rate = float(np.mean(recent_ep_succ[-window:])) if recent_ep_succ else 0.0
+            cur_std = float(torch.exp(actor.log_std.clamp(-4.0, 0.5)).mean().item())
             rec = {
                 "update": update_idx,
                 "env_steps": total_env_steps,
@@ -672,16 +694,24 @@ def _run_ppo_residual_rl(
                 "grasp_rate": round(grasp_rate, 4),
                 "success_rate": round(succ_rate, 4),
                 "mean_delta_abs": round(float(np.mean(delta_abs_list)), 5),
-                "pg_loss": round(float(np.mean(pg_losses)), 5),
-                "vf_loss": round(float(np.mean(vf_losses)), 5),
+                "mean_mu_abs": round(float(np.mean(mu_abs_list)), 5),
+                "actor_std": round(cur_std, 4),
+                "approx_kl": round(float(np.mean(kl_vals)), 5) if kl_vals else 0.0,
+                "actor_grad_norm": round(float(np.mean(actor_gns)), 4) if actor_gns else 0.0,
+                "critic_grad_norm": round(float(np.mean(critic_gns)), 4) if critic_gns else 0.0,
+                "pg_loss": round(float(np.mean(pg_losses)), 5) if pg_losses else 0.0,
+                "vf_loss": round(float(np.mean(vf_losses)), 5) if vf_losses else 0.0,
                 "fps": round(total_env_steps / elapsed, 1),
             }
             history.append(rec)
             append_loss_record(rl_jsonl, rec)
+            warm_tag = " [WARMUP]" if not do_actor_step else ""
             print(
                 f"[residual_rl] upd={update_idx:4d} steps={total_env_steps:7d}/{args.total_env_steps} "
-                f"| rew={mean_rew:6.2f} | grasp={grasp_rate*100:5.1f}% | succ={succ_rate*100:5.1f}% "
-                f"| |da|={rec['mean_delta_abs']:.4f} | fps={rec['fps']:.1f}",
+                f"| rew={mean_rew:6.1f} | grasp={grasp_rate*100:5.1f}% | succ={succ_rate*100:5.1f}% "
+                f"| |mu|={rec['mean_mu_abs']:.4f} |da|={rec['mean_delta_abs']:.4f} std={cur_std:.2f} "
+                f"| vf={rec['vf_loss']:.2f} kl={rec['approx_kl']:.4f} a_gn={rec['actor_grad_norm']:.2f} "
+                f"| fps={rec['fps']:.1f}{warm_tag}",
                 flush=True,
             )
 
@@ -790,6 +820,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ent-coef", type=float, default=0.005)
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--l2-coef", type=float, default=0.01, help="Residual L2 penalty weight")
+    p.add_argument("--reward-scale", type=float, default=0.1, help="Scale factor applied to macro-step dense reward")
+    p.add_argument("--critic-warmup-updates", type=int, default=3, help="Initial updates training Critic only before Actor steps")
+    p.add_argument("--target-kl", type=float, default=0.05, help="Early-stop PPO epochs when approx_kl exceeds this threshold")
     p.add_argument("--seed", type=int, default=42)
 
     # Checkpointing & periodic eval
