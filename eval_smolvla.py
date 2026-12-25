@@ -63,6 +63,7 @@ def evaluate_smolvla_seeds(
     open_gripper_start_step: int = 12,
     open_gripper_max_events: int = 1,
     sim_backend: str = "auto",
+    control_mode: str = "auto",
     save_video: bool = True,
     make_overview_video: bool = True,
     save_hdf5: bool = False,
@@ -114,6 +115,22 @@ def evaluate_smolvla_seeds(
             value_token=float(value_token),
         )
 
+    resolved_control_mode = str(control_mode or "auto").strip()
+    if resolved_control_mode == "auto":
+        inferred_ctrl = getattr(policy, "control_mode", None)
+        if not inferred_ctrl and checkpoint_dir:
+            stats_path = Path(checkpoint_dir) / "smolvla_norm_stats.json"
+            if stats_path.is_file():
+                try:
+                    st_doc = json.loads(stats_path.read_text(encoding="utf-8"))
+                    inferred_ctrl = (st_doc.get("_meta") or {}).get("control_mode")
+                    if not inferred_ctrl and len((st_doc.get("action") or {}).get("mean", [])) == 7:
+                        inferred_ctrl = "pd_ee_delta_pose"
+                except Exception:
+                    inferred_ctrl = None
+        resolved_control_mode = str(inferred_ctrl or task_cfg.get("robot", {}).get("control_mode", "pd_joint_pos"))
+    task_cfg.setdefault("robot", {})["control_mode"] = resolved_control_mode
+
     out_dir = make_timestamped_dir(output_root, task_id=task_id, tag=tag)
     videos_dir = out_dir / "videos"
     traj_dir = out_dir / "trajectories"
@@ -143,6 +160,7 @@ def evaluate_smolvla_seeds(
             "action_horizon_exec": int(action_horizon_exec),
             "use_value_state": bool(use_value_state),
             "value_token": float(value_token),
+            "control_mode": resolved_control_mode,
             "sim_backend": sim_backend,
             "save_video": bool(save_video),
             "make_overview_video": bool(make_overview_video),
@@ -205,7 +223,7 @@ def evaluate_smolvla_seeds(
                                 remaining_forced_open == 0
                                 and events_fired < open_gripper_max_events
                                 and env.step_count >= open_gripper_start_step
-                                and (st["is_grasping_target"] or float(act[7]) <= 0.0)
+                                and (st["is_grasping_target"] or float(act[-1]) <= 0.0)
                             ):
                                 remaining_forced_open = max(1, int(open_gripper_duration))
                                 events_fired += 1
@@ -217,7 +235,7 @@ def evaluate_smolvla_seeds(
                                 if perturbation_mode == "position_jolt":
                                     act[0] += 0.035
                                     act[1] -= 0.035
-                                act[7] = grip_open_val
+                                act[-1] = grip_open_val
                                 remaining_forced_open -= 1
                                 if remaining_forced_open == 0:
                                     st_post = env.get_privileged_state()
@@ -346,6 +364,7 @@ def evaluate_smolvla_seeds(
     summary = {
         "task_id": task_id,
         "policy_name": policy.name,
+        "control_mode": resolved_control_mode,
         "checkpoint_dir": str(checkpoint_dir) if checkpoint_dir else None,
         "residual_ckpt": str(residual_ckpt) if residual_ckpt else None,
         "split": split,
@@ -409,6 +428,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--open-gripper-start-step", type=int, default=12)
     p.add_argument("--open-gripper-max-events", type=int, default=1)
     p.add_argument("--sim-backend", default="auto", choices=["auto", "maniskill", "mock"])
+    p.add_argument(
+        "--control-mode",
+        default="auto",
+        choices=["auto", "pd_joint_pos", "pd_ee_delta_pose"],
+        help="ManiSkill robot controller mode (auto infers from checkpoint smolvla_norm_stats.json)",
+    )
     p.add_argument("--output-root", default=str(TOOLS_DIR / "evals"), help="Parent directory for timestamped eval runs")
     p.add_argument("--tag", default=None, help="Optional suffix tag for eval output directory")
     p.add_argument("--no-video", action="store_true", help="Disable MP4 video generation")
@@ -443,6 +468,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         open_gripper_start_step=args.open_gripper_start_step,
         open_gripper_max_events=args.open_gripper_max_events,
         sim_backend=args.sim_backend,
+        control_mode=args.control_mode,
         save_video=not args.no_video,
         make_overview_video=not args.no_overview_video,
         save_hdf5=args.save_hdf5,

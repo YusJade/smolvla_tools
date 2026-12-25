@@ -34,6 +34,7 @@ from smolvla_tools.common import (
     ensure_traj_on_path,
     maybe_allow_any_seed,
     parse_seed_spec,
+    resolve_state_representation,
     validate_seeds_for_split,
 )
 
@@ -144,8 +145,10 @@ def _run_collection_worker(cfg: Dict[str, Any]) -> Dict[str, Any]:
     clean_jitter_yaw_deg = float(cfg["clean_jitter_yaw_deg"])
     clean_jitter_height = float(cfg["clean_jitter_height"])
     error_types = str(cfg["error_types"])
+    control_mode = str(cfg.get("control_mode", "pd_joint_pos"))
 
     task_cfg = load_task_config(task_id)
+    task_cfg.setdefault("robot", {})["control_mode"] = control_mode
     clean_summaries: List[Dict[str, Any]] = []
     perturbed_summaries: List[Dict[str, Any]] = []
     clean_frames: List[int] = []
@@ -335,6 +338,8 @@ def collect_smolvla_dataset(
     export_stage: Optional[str] = None,
     fps: int = 20,
     num_workers: int = 1,
+    control_mode: str = "pd_joint_pos",
+    state_representation: str = "auto",
     traj_root: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Collect clean and/or perturbed expert trajectories (single or multi-process) and optionally export LeRobot."""
@@ -348,6 +353,10 @@ def collect_smolvla_dataset(
         raise ValueError(f"Unsupported mode '{mode}'. Choose from 'clean', 'perturbed', 'both'.")
 
     task_id = canonical_task_id(task)
+    control_mode_key = str(control_mode or "pd_joint_pos").strip()
+    if control_mode_key not in ("pd_joint_pos", "pd_ee_delta_pose"):
+        raise ValueError(f"Unsupported control_mode '{control_mode}'. Choose 'pd_joint_pos' or 'pd_ee_delta_pose'.")
+    state_rep_key = resolve_state_representation(control_mode_key, state_representation)
     validated_seeds = validate_seeds_for_split(seeds, split=split, allow_any_seed=allow_any_seed)
     use_clean_jitter = (trajs_per_seed > 1) if clean_jitter is None else bool(clean_jitter)
 
@@ -411,6 +420,7 @@ def collect_smolvla_dataset(
                 "clean_jitter_yaw_deg": float(clean_jitter_yaw_deg),
                 "clean_jitter_height": float(clean_jitter_height),
                 "error_types": error_types,
+                "control_mode": control_mode_key,
             }
         )
 
@@ -505,10 +515,14 @@ def collect_smolvla_dataset(
             include_value_state=include_value_state,
             fixed_value_token=fixed_value_token,
             enforce_train_split=False,
+            state_representation=state_rep_key,
+            control_mode=control_mode_key,
         )
         print(
             f"[collect] Exported LeRobot(smolvla) dataset -> {resolved_lerobot_dir} "
-            f"(episodes={lerobot_summary.get('total_episodes')}, frames={lerobot_summary.get('total_frames')})",
+            f"(episodes={lerobot_summary.get('total_episodes')}, frames={lerobot_summary.get('total_frames')}, "
+            f"control_mode={control_mode_key}, state={state_rep_key}/{lerobot_summary.get('state_dim')}D, "
+            f"action={lerobot_summary.get('action_dim')}D)",
             flush=True,
         )
 
@@ -516,6 +530,8 @@ def collect_smolvla_dataset(
         "task_id": task_id,
         "split": split,
         "mode": mode_key,
+        "control_mode": control_mode_key,
+        "state_representation": state_rep_key,
         "seeds": validated_seeds,
         "trajs_per_seed": int(trajs_per_seed),
         "perturbed_per_seed": int(perturbed_per_seed),
@@ -543,6 +559,8 @@ def collect_smolvla_dataset(
         "split": split,
         "allow_any_seed": bool(allow_any_seed),
         "mode": mode_key,
+        "control_mode": control_mode_key,
+        "state_representation": state_rep_key,
         "trajs_per_seed": int(trajs_per_seed),
         "perturbed_per_seed": int(perturbed_per_seed),
         "num_workers": effective_workers,
@@ -606,6 +624,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--clean-jitter-height", type=float, default=0.015, help="Clean pre-grasp/lift height jitter (meters)")
     p.add_argument("--max-attempts-per-traj", type=int, default=6)
     p.add_argument("--sim-backend", default="auto", choices=["auto", "maniskill", "mock"])
+    p.add_argument(
+        "--control-mode",
+        default="pd_joint_pos",
+        choices=["pd_joint_pos", "pd_ee_delta_pose"],
+        help="ManiSkill robot controller mode (8D absolute qpos or 7D end-effector delta pose)",
+    )
+    p.add_argument(
+        "--state-representation",
+        default="auto",
+        choices=["auto", "qpos", "ee_rot6d"],
+        help="Exported observation.state representation (auto: ee_rot6d for pd_ee_delta_pose, qpos for pd_joint_pos)",
+    )
     p.add_argument("--output-dir", required=True, help="Output directory for HDF5 and exported LeRobot dataset")
     p.add_argument("--save-video", action="store_true", help="Also save raw HDF5-paired MP4 during collection")
     p.add_argument("--no-export-lerobot", action="store_true", help="Only collect HDF5; skip LeRobot export")
@@ -644,6 +674,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         export_stage=args.export_stage,
         fps=args.fps,
         num_workers=args.num_workers,
+        control_mode=args.control_mode,
+        state_representation=args.state_representation,
         traj_root=args.traj_root,
     )
     print(json.dumps(manifest["attempt_summary"], indent=2))

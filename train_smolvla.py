@@ -46,6 +46,7 @@ from smolvla_tools.common import (
     infer_dataset_seeds,
     make_timestamped_dir,
     parse_seed_spec,
+    resolve_state_representation,
     save_run_config,
     tee_stdout_to_file,
     update_symlink,
@@ -154,6 +155,26 @@ class SmolVLAShardDataset:
         # Recompute normalization stats strictly on the selected subset when filtered
         if allowed_set is not None and len(selected_indices) < len(all_shards):
             self.stats = self._recompute_subset_stats(self._episodes, self.stats)
+
+        # Ensure stats carries _meta (control_mode, state_representation, state_dim, action_dim)
+        state_dim = len(self.stats["observation.state"]["mean"])
+        action_dim = len(self.stats["action"]["mean"])
+        meta = dict(self.stats.get("_meta") or {})
+        meta.setdefault(
+            "control_mode",
+            str(self.info.get("control_mode") or ("pd_ee_delta_pose" if action_dim == 7 else "pd_joint_pos")),
+        )
+        meta.setdefault(
+            "state_representation",
+            str(self.info.get("state_representation") or ("ee_rot6d" if state_dim in (10, 11) else "qpos")),
+        )
+        meta["state_dim"] = state_dim
+        meta["action_dim"] = action_dim
+        self.stats["_meta"] = meta
+        self.control_mode: str = meta["control_mode"]
+        self.state_representation: str = meta["state_representation"]
+        self.state_dim: int = state_dim
+        self.action_dim: int = action_dim
 
     @staticmethod
     def _recompute_subset_stats(episodes: Sequence[Dict[str, Any]], base_stats: Dict[str, Any]) -> Dict[str, Any]:
@@ -423,6 +444,7 @@ def _run_subprocess_eval(
     inject_perturbation: bool,
     traj_root: Optional[str],
     policy_backend: str = "smolvla",
+    control_mode: str = "auto",
 ) -> Dict[str, Any]:
     """Run periodic ID or OOD eval via `smolvla_tools/eval_smolvla.py` in a clean subprocess."""
     cmd = [
@@ -446,6 +468,8 @@ def _run_subprocess_eval(
         str(value_token),
         "--sim-backend",
         sim_backend,
+        "--control-mode",
+        str(control_mode or "auto"),
     ]
     if ckpt_dir is not None and policy_backend == "smolvla":
         cmd.extend(["--checkpoint-dir", str(ckpt_dir)])
@@ -489,6 +513,7 @@ def _run_periodic_evals_for_step(
     args: argparse.Namespace,
     task_id: str,
     policy_backend: str = "smolvla",
+    control_mode: str = "auto",
 ) -> Dict[str, float]:
     """Run any due ID / OOD evals at `step`, append to `eval_history.json`, and return scores."""
     scores: Dict[str, float] = {}
@@ -515,6 +540,7 @@ def _run_periodic_evals_for_step(
             inject_perturbation=spec["inject_perturbation"],
             traj_root=args.traj_root,
             policy_backend=policy_backend,
+            control_mode=control_mode,
         )
         eval_history.append(ev)
         (metrics_dir / "eval_history.json").write_text(
@@ -613,6 +639,7 @@ def _run_mock_training_loop(
                 args=args,
                 task_id=task_id,
                 policy_backend="scripted",
+                control_mode=ds.control_mode,
             )
             for k, v in scores.items():
                 if v >= best_scores[k] and v >= 0.0:
@@ -904,6 +931,7 @@ def _run_torch_training_loop(
                     args=args,
                     task_id=task_id,
                     policy_backend="smolvla",
+                    control_mode=ds.control_mode,
                 )
                 for k, v in scores.items():
                     if v >= best_scores[k] and v >= 0.0:
@@ -985,6 +1013,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fixed-value-token", type=float, default=1.0)
     p.add_argument("--export-stage", default=None, choices=["clean", "rai", "vcr"])
     p.add_argument("--fps", type=int, default=20)
+    p.add_argument(
+        "--control-mode",
+        default="auto",
+        choices=["auto", "pd_joint_pos", "pd_ee_delta_pose"],
+        help="Robot controller mode (auto: infer from --dataset-dir, or pd_joint_pos for inline collection)",
+    )
+    p.add_argument(
+        "--state-representation",
+        default="auto",
+        choices=["auto", "qpos", "ee_rot6d"],
+        help="State representation (auto: ee_rot6d for pd_ee_delta_pose, qpos for pd_joint_pos)",
+    )
 
     # Model & optimizer
     p.add_argument("--pretrained", default="lerobot/smolvla_base", help="Pretrained SmolVLA HF repo or local path")
@@ -1093,6 +1133,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not args.seeds and not args.seed_range:
                 raise ValueError("Provide either --dataset-dir OR (--seeds / --seed-range) for inline collection.")
             inline_seeds = parse_seed_spec(seeds=args.seeds, seed_range=args.seed_range)
+            inline_ctrl = "pd_joint_pos" if args.control_mode == "auto" else str(args.control_mode)
+            inline_rep = resolve_state_representation(inline_ctrl, args.state_representation)
             ds_name = args.dataset_name or build_dataset_dir_name(
                 task_id=task_id,
                 mode=args.collect_mode,
@@ -1100,6 +1142,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 trajs_per_seed=args.trajs_per_seed,
                 perturbed_per_seed=args.perturbed_per_seed,
                 include_value_state=not args.no_value_state,
+                control_mode=inline_ctrl,
+                state_representation=inline_rep,
             )
             inline_ds_root = (Path(args.datasets_root) / ds_name).resolve()
             cached_lerobot = inline_ds_root / "lerobot_smolvla"
@@ -1126,6 +1170,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         include_value_state=not args.no_value_state,
                         trajs_per_seed=args.trajs_per_seed,
                         perturbed_per_seed=args.perturbed_per_seed,
+                        control_mode=inline_ctrl,
+                        state_representation=inline_rep,
                     )
                 )
                 if superset_hit is not None:
@@ -1151,7 +1197,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(
                         f"[train_smolvla] Collecting dataset into {inline_ds_root} "
                         f"(task={task_id}, num_seeds={len(inline_seeds)}, mode={args.collect_mode}, "
-                        f"trajs_per_seed={args.trajs_per_seed})",
+                        f"control_mode={inline_ctrl}, state_rep={inline_rep}, trajs_per_seed={args.trajs_per_seed})",
                         flush=True,
                     )
                     collection_manifest = collect_smolvla_dataset(
@@ -1177,6 +1223,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         export_stage=args.export_stage,
                         fps=args.fps,
                         num_workers=args.collect_workers,
+                        control_mode=inline_ctrl,
+                        state_representation=inline_rep,
                         traj_root=args.traj_root,
                     )
                     dataset_dir = Path(collection_manifest["lerobot_dir"]).resolve()
@@ -1205,6 +1253,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "run_dir": str(run_dir),
             "task_id": task_id,
+            "control_mode": ds.control_mode,
+            "state_representation": ds.state_representation,
+            "state_dim": ds.state_dim,
+            "action_dim": ds.action_dim,
             "resolved_dataset_dir": str(dataset_dir),
             "superset_reuse": superset_info,
             "filtered_seeds": effective_train_seeds if filter_seeds is not None else None,
@@ -1217,7 +1269,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         print(
             f"[train_smolvla] Loaded LeRobot dataset: episodes={len(ds.shard_files)}, frames={len(ds)}, "
-            f"state_dim={len(ds.stats['observation.state']['mean'])}",
+            f"control_mode={ds.control_mode}, state={ds.state_representation}({ds.state_dim}D), "
+            f"action={ds.action_dim}D",
             flush=True,
         )
 

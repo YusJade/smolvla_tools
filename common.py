@@ -174,6 +174,13 @@ def format_seed_tag(seeds: Sequence[int]) -> str:
     return f"s{min(vals)}-{max(vals)}_k{len(vals)}_{digest}"
 
 
+def resolve_state_representation(control_mode: str, state_representation: Optional[str] = "auto") -> str:
+    rep = str(state_representation or "auto").strip().lower()
+    if rep in ("qpos", "ee_rot6d"):
+        return rep
+    return "ee_rot6d" if str(control_mode).strip() == "pd_ee_delta_pose" else "qpos"
+
+
 def build_dataset_dir_name(
     task_id: str,
     mode: str,
@@ -181,11 +188,14 @@ def build_dataset_dir_name(
     trajs_per_seed: int = 1,
     perturbed_per_seed: int = 1,
     include_value_state: bool = True,
+    control_mode: str = "pd_joint_pos",
+    state_representation: str = "auto",
 ) -> str:
     """Build deterministic semantic dataset directory name under `datasets/`.
 
     Examples:
       - `StackCube-v1_clean_s3000-4000_n1001_9d`
+      - `StackCube-v1_clean_s3001-4000_n1000_ee_delta_11d`
       - `StackCube-v1_clean_s3000_t4_n4_9d`
       - `StackCube-v1_both_s3000_t4p2_n6_9d`
     """
@@ -207,7 +217,12 @@ def build_dataset_dir_name(
         parts.append(f"t{int(trajs_per_seed)}p{int(perturbed_per_seed)}")
 
     parts.append(f"n{total}")
-    parts.append("9d" if include_value_state else "8d")
+    ctrl = str(control_mode or "pd_joint_pos").strip()
+    rep = resolve_state_representation(ctrl, state_representation)
+    if ctrl == "pd_ee_delta_pose":
+        parts.append("ee_delta")
+    base_dim = 10 if rep == "ee_rot6d" else 8
+    parts.append(f"{base_dim + (1 if include_value_state else 0)}d")
     return "_".join(parts)
 
 
@@ -351,12 +366,13 @@ def find_superset_dataset(
     include_value_state: bool = True,
     trajs_per_seed: int = 1,
     perturbed_per_seed: int = 1,
+    control_mode: str = "pd_joint_pos",
+    state_representation: str = "auto",
 ) -> Optional[Dict[str, Any]]:
     """Find an existing compatible dataset under `datasets_root` whose seeds are a superset of `target_seeds`.
 
-    Matches `task_id`, `mode`, `state_dim` (8D vs 9D), and `trajs_per_seed` / `perturbed_per_seed`,
-    and verifies that `target_seeds` is covered by the candidate's manifest or episodes metadata.
-    Prefers the smallest superset (closest in size to `target_seeds`).
+    Matches `task_id`, `mode`, `control_mode`, `state_representation`, `state_dim`, `action_dim`,
+    and `trajs_per_seed` / `perturbed_per_seed`. Prefers the smallest superset.
     """
     root = Path(datasets_root)
     if not root.is_dir():
@@ -366,7 +382,10 @@ def find_superset_dataset(
     if not target_set:
         return None
     mode_key = str(mode).strip().lower()
-    want_state_dim = 9 if include_value_state else 8
+    want_ctrl = str(control_mode or "pd_joint_pos").strip()
+    want_rep = resolve_state_representation(want_ctrl, state_representation)
+    want_state_dim = (10 if want_rep == "ee_rot6d" else 8) + (1 if include_value_state else 0)
+    want_action_dim = 7 if want_ctrl == "pd_ee_delta_pose" else 8
 
     best_match: Optional[Tuple[int, Dict[str, Any]]] = None
     for cand in sorted(root.iterdir()):
@@ -391,9 +410,18 @@ def find_superset_dataset(
         except Exception:
             continue
 
-        # Check state_dim (8D vs 9D)
+        # Check state_dim, action_dim, control_mode, and state_representation
         st_shape = ((info.get("features") or {}).get("observation.state") or {}).get("shape") or []
         if st_shape and int(st_shape[0]) != want_state_dim:
+            continue
+        act_shape = ((info.get("features") or {}).get("action") or {}).get("shape") or []
+        if act_shape and int(act_shape[0]) != want_action_dim:
+            continue
+        cand_ctrl = str(info.get("control_mode") or manifest.get("control_mode") or ("pd_ee_delta_pose" if act_shape and int(act_shape[0]) == 7 else "pd_joint_pos"))
+        if cand_ctrl != want_ctrl:
+            continue
+        cand_rep = str(info.get("state_representation") or manifest.get("state_representation") or ("ee_rot6d" if st_shape and int(st_shape[0]) in (10, 11) else "qpos"))
+        if cand_rep != want_rep:
             continue
 
         # Check task_id & mode from manifest when available
