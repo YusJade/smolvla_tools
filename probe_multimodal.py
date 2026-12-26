@@ -253,6 +253,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cube_a_xy = np.asarray(st["cubeA_pose"][:2], dtype=np.float64)
                 _, u_perp = _perp_unit_xy(tcp_xy, cube_a_xy)
 
+                pos_lim, rot_lim = env.get_ee_delta_limits()
                 sample_trajs_xy: List[List[List[float]]] = []
                 sample_peak_lat_cm: List[float] = []
                 sample_cum_yaw_deg: List[float] = []
@@ -261,14 +262,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     torch.manual_seed(10000 + seed * 100 + s_i)
                     if torch.cuda.is_available():
                         torch.cuda.manual_seed_all(10000 + seed * 100 + s_i)
-                    chunk = policy.infer_action_chunk(obs)  # [chunk_size, 7]
-                    dxy = np.cumsum(chunk[:, :2].astype(np.float64), axis=0)
+                    chunk = policy.infer_action_chunk(obs)  # [chunk_size, 7], normalized [-1, 1]
+                    dxy = np.cumsum(chunk[:, :2].astype(np.float64) * pos_lim, axis=0)
                     pts_xy = np.vstack([tcp_xy[None, :], tcp_xy[None, :] + dxy])
                     lat_m = (pts_xy - tcp_xy[None, :]) @ u_perp
                     peak_idx = int(np.argmax(np.abs(lat_m)))
                     peak_lat_cm = float(lat_m[peak_idx] * 100.0)
-                    # Note: ManiSkill3 PDEEPoseController uses R_step.T so raw action[5] is negated world yaw delta
-                    cum_yaw_deg = float(np.rad2deg(-np.sum(chunk[:, 5].astype(np.float64))))
+                    # Note: ManiSkill3 PDEEPoseController uses R_step.T so raw action[5] * rot_lim is negated world yaw delta
+                    cum_yaw_deg = float(np.rad2deg(-np.sum(chunk[:, 5].astype(np.float64) * rot_lim)))
                     sample_trajs_xy.append(pts_xy.tolist())
                     sample_peak_lat_cm.append(peak_lat_cm)
                     sample_cum_yaw_deg.append(cum_yaw_deg)
@@ -323,7 +324,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 chunk_ptr = 0
                             act = chunk_buf[chunk_ptr]
                             chunk_ptr += 1
-                            obs, _, done, _ = env.step(act)
+                            step_out = env.step(act)
+                            if len(step_out) == 5:
+                                obs, _, terminated, truncated, _ = step_out
+                                done = bool(terminated or truncated)
+                            else:
+                                obs, _, done, _ = step_out
                             st_cur = env.get_privileged_state()
                             if step_i < 45:
                                 lat_cm = float((np.asarray(st_cur["tcp_pose"][:2]) - tcp0) @ u_perp * 100.0)
